@@ -123,132 +123,23 @@ class _ContactDetailScreenState extends State<ContactDetailScreen> {
   }
 
   Future<void> _editContact(Contact contact) async {
-    final nameCtrl = TextEditingController(text: contact.name);
-    final phoneCtrl = TextEditingController(text: contact.phone);
-    String selectedPreset = contact.avatarPreset;
-    String selectedImagePath = contact.avatarImagePath;
-    String? newPickedPath;
-    bool removedAvatar = false;
-    String? err;
-
-    final saved = await showModalBottomSheet<bool>(
+    final result = await showModalBottomSheet<_EditContactResult>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.white,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setSheetState) => SafeArea(
-          child: Padding(
-            padding: EdgeInsets.only(
-              left: 16,
-              right: 16,
-              top: 18,
-              bottom: MediaQuery.of(ctx).viewInsets.bottom + 18,
-            ),
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Text(
-                    'تعديل بيانات ال${contact.ledgerType.singularAr}',
-                    style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
-                  ),
-                  const SizedBox(height: 14),
-                  ContactAvatarPicker(
-                    name: nameCtrl.text,
-                    selectedPreset: selectedPreset,
-                    selectedImagePath: selectedImagePath,
-                    onPresetSelected: (presetId) {
-                      setSheetState(() {
-                        selectedPreset = presetId;
-                        selectedImagePath = '';
-                        newPickedPath = null;
-                        removedAvatar = false;
-                      });
-                    },
-                    onImagePicked: (path) {
-                      setSheetState(() {
-                        selectedImagePath = path;
-                        newPickedPath = path;
-                        selectedPreset = '';
-                        removedAvatar = false;
-                      });
-                    },
-                    onClear: () {
-                      setSheetState(() {
-                        selectedPreset = '';
-                        selectedImagePath = '';
-                        newPickedPath = null;
-                        removedAvatar = true;
-                      });
-                    },
-                  ),
-                  const SizedBox(height: 14),
-                  TextField(
-                    controller: nameCtrl,
-                    onChanged: (_) => setSheetState(() {}),
-                    decoration: const InputDecoration(
-                      labelText: 'الاسم',
-                      prefixIcon: Icon(Icons.person_outline_rounded),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: phoneCtrl,
-                    keyboardType: TextInputType.phone,
-                    textDirection: TextDirection.ltr,
-                    decoration: const InputDecoration(
-                      labelText: 'رقم الهاتف / واتساب',
-                      prefixIcon: Icon(Icons.phone_outlined),
-                    ),
-                  ),
-                  if (err != null) ...[
-                    const SizedBox(height: 8),
-                    Text(err!, style: const TextStyle(color: KunnashColors.red)),
-                  ],
-                  const SizedBox(height: 16),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: OutlinedButton(
-                          onPressed: () => Navigator.of(ctx).pop(false),
-                          child: const Text('إلغاء'),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: ElevatedButton.icon(
-                          onPressed: () {
-                            if (nameCtrl.text.trim().isEmpty) {
-                              setSheetState(() => err = 'يرجى كتابة الاسم');
-                              return;
-                            }
-                            Navigator.of(ctx).pop(true);
-                          },
-                          icon: const Icon(Icons.save_outlined),
-                          label: const Text('حفظ'),
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
+      builder: (_) => _EditContactSheet(contact: contact),
     );
-    if (saved == true) {
+    if (result != null) {
       await widget.controller.updateContact(
         contact,
-        name: nameCtrl.text,
-        phone: phoneCtrl.text,
-        avatarPreset: selectedPreset.isNotEmpty ? selectedPreset : null,
-        sourceAvatarPath: newPickedPath,
-        removeAvatar: removedAvatar,
+        name: result.name,
+        phone: result.phone,
+        avatarPreset: result.avatarPreset,
+        sourceAvatarPath: result.newPickedPath,
+        removeAvatar: result.removedAvatar,
       );
     }
   }
@@ -300,7 +191,10 @@ class _ContactDetailScreenState extends State<ContactDetailScreen> {
     try {
       await _channel.invokeMethod('dialPhone', {'phone': phone});
     } catch (_) {
-      // Ignore on unsupported platforms.
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('تعذر فتح تطبيق الاتصال')),
+      );
     }
   }
 
@@ -559,8 +453,6 @@ class _ContactDetailScreenState extends State<ContactDetailScreen> {
                                 final soft = isGave
                                     ? KunnashColors.redSoft
                                     : KunnashColors.greenSoft;
-                                final hasLocalFile = tx.imagePath.isNotEmpty &&
-                                    File(tx.imagePath).existsSync();
 
                                 return Card(
                                   child: InkWell(
@@ -693,7 +585,7 @@ class _ContactDetailScreenState extends State<ContactDetailScreen> {
                                                     ),
                                                   ),
                                                 ],
-                                                if (hasLocalFile) ...[
+                                                if (tx.imagePath.isNotEmpty) ...[
                                                   const SizedBox(height: 8),
                                                   GestureDetector(
                                                     onTap: () =>
@@ -705,30 +597,16 @@ class _ContactDetailScreenState extends State<ContactDetailScreen> {
                                                         File(tx.imagePath),
                                                         height: 92,
                                                         width: 132,
+                                                        cacheWidth: 396,
                                                         fit: BoxFit.cover,
+                                                        errorBuilder: (_, _, _) =>
+                                                            const _MissingAttachmentPlaceholder(),
                                                       ),
                                                     ),
                                                   ),
                                                 ] else if (tx.imageId.isNotEmpty) ...[
                                                   const SizedBox(height: 6),
-                                                  const Row(
-                                                    children: [
-                                                      Icon(
-                                                        Icons.cloud_download_outlined,
-                                                        size: 14,
-                                                        color: KunnashColors.textSecondary,
-                                                      ),
-                                                      SizedBox(width: 4),
-                                                      Text(
-                                                        'صورة مرفقة (تُحمَّل عند المزامنة)',
-                                                        style: TextStyle(
-                                                          fontSize: 11,
-                                                          color: KunnashColors
-                                                              .textSecondary,
-                                                        ),
-                                                      ),
-                                                    ],
-                                                  ),
+                                                  const _MissingAttachmentPlaceholder(),
                                                 ],
                                               ],
                                             ),
@@ -857,6 +735,197 @@ class _MiniTotal extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _EditContactResult {
+  const _EditContactResult({
+    required this.name,
+    required this.phone,
+    this.avatarPreset,
+    this.newPickedPath,
+    this.removedAvatar = false,
+  });
+
+  final String name;
+  final String phone;
+  final String? avatarPreset;
+  final String? newPickedPath;
+  final bool removedAvatar;
+}
+
+class _EditContactSheet extends StatefulWidget {
+  const _EditContactSheet({required this.contact});
+  final Contact contact;
+
+  @override
+  State<_EditContactSheet> createState() => _EditContactSheetState();
+}
+
+class _EditContactSheetState extends State<_EditContactSheet> {
+  late final TextEditingController _nameCtrl;
+  late final TextEditingController _phoneCtrl;
+  late String _selectedPreset;
+  late String _selectedImagePath;
+  String? _newPickedPath;
+  bool _removedAvatar = false;
+  String? _err;
+
+  @override
+  void initState() {
+    super.initState();
+    _nameCtrl = TextEditingController(text: widget.contact.name);
+    _phoneCtrl = TextEditingController(text: widget.contact.phone);
+    _selectedPreset = widget.contact.avatarPreset;
+    _selectedImagePath = widget.contact.avatarImagePath;
+  }
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    _phoneCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      child: Padding(
+        padding: EdgeInsets.only(
+          left: 16,
+          right: 16,
+          top: 18,
+          bottom: MediaQuery.of(context).viewInsets.bottom + 18,
+        ),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                'تعديل بيانات ال${widget.contact.ledgerType.singularAr}',
+                style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+              ),
+              const SizedBox(height: 14),
+              ContactAvatarPicker(
+                name: _nameCtrl.text,
+                selectedPreset: _selectedPreset,
+                selectedImagePath: _selectedImagePath,
+                onPresetSelected: (presetId) {
+                  setState(() {
+                    _selectedPreset = presetId;
+                    _selectedImagePath = '';
+                    _newPickedPath = null;
+                    _removedAvatar = false;
+                  });
+                },
+                onImagePicked: (path) {
+                  setState(() {
+                    _selectedImagePath = path;
+                    _newPickedPath = path;
+                    _selectedPreset = '';
+                    _removedAvatar = false;
+                  });
+                },
+                onClear: () {
+                  setState(() {
+                    _selectedPreset = '';
+                    _selectedImagePath = '';
+                    _newPickedPath = null;
+                    _removedAvatar = true;
+                  });
+                },
+              ),
+              const SizedBox(height: 14),
+              TextField(
+                key: const Key('edit_contact_name_field'),
+                controller: _nameCtrl,
+                onChanged: (_) => setState(() {}),
+                decoration: const InputDecoration(
+                  labelText: 'الاسم',
+                  prefixIcon: Icon(Icons.person_outline_rounded),
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                key: const Key('edit_contact_phone_field'),
+                controller: _phoneCtrl,
+                keyboardType: TextInputType.phone,
+                textDirection: TextDirection.ltr,
+                decoration: const InputDecoration(
+                  labelText: 'رقم الهاتف / واتساب',
+                  prefixIcon: Icon(Icons.phone_outlined),
+                ),
+              ),
+              if (_err != null) ...[
+                const SizedBox(height: 8),
+                Text(_err!, style: const TextStyle(color: KunnashColors.red)),
+              ],
+              const SizedBox(height: 16),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton(
+                      onPressed: () => Navigator.of(context).pop(),
+                      child: const Text('إلغاء'),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: ElevatedButton.icon(
+                      key: const Key('edit_contact_save_btn'),
+                      onPressed: () {
+                        if (_nameCtrl.text.trim().isEmpty) {
+                          setState(() => _err = 'يرجى كتابة الاسم');
+                          return;
+                        }
+                        Navigator.of(context).pop(
+                          _EditContactResult(
+                            name: _nameCtrl.text,
+                            phone: _phoneCtrl.text,
+                            avatarPreset:
+                                _selectedPreset.isNotEmpty ? _selectedPreset : null,
+                            newPickedPath: _newPickedPath,
+                            removedAvatar: _removedAvatar,
+                          ),
+                        );
+                      },
+                      icon: const Icon(Icons.save_outlined),
+                      label: const Text('حفظ'),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _MissingAttachmentPlaceholder extends StatelessWidget {
+  const _MissingAttachmentPlaceholder();
+
+  @override
+  Widget build(BuildContext context) {
+    return const Row(
+      children: [
+        Icon(
+          Icons.cloud_download_outlined,
+          size: 14,
+          color: KunnashColors.textSecondary,
+        ),
+        SizedBox(width: 4),
+        Text(
+          'صورة مرفقة (تُحمَّل عند المزامنة)',
+          style: TextStyle(
+            fontSize: 11,
+            color: KunnashColors.textSecondary,
+          ),
+        ),
+      ],
     );
   }
 }

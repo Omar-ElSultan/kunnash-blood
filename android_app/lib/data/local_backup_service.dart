@@ -4,7 +4,9 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+import 'package:uuid/uuid.dart';
 
+import '../core/blood_engine.dart';
 import '../models/ledger_models.dart';
 import 'local_db.dart';
 
@@ -27,11 +29,26 @@ class BackupImageEntry {
         'data_b64': dataB64,
       };
 
-  factory BackupImageEntry.fromJson(Map<String, dynamic> m) => BackupImageEntry(
-        id: m['id'] as String? ?? '',
-        mime: m['mime'] as String? ?? 'image/jpeg',
-        dataB64: m['data_b64'] as String? ?? '',
-      );
+  factory BackupImageEntry.fromJson(Map<String, dynamic> m) {
+    final idRaw = m['id'];
+    final mimeRaw = m['mime'];
+    final dataRaw = m['data_b64'];
+    if (idRaw is! String || !isSafeAssetId(idRaw)) {
+      throw const FormatException('معرّف الصورة في النسخة الاحتياطية غير صالح');
+    }
+    final mime = mimeRaw is String ? mimeRaw.trim().toLowerCase() : '';
+    if (!LocalBackupService.allowedImageMimes.contains(mime)) {
+      throw const FormatException('نوع الصورة في النسخة الاحتياطية غير مدعوم');
+    }
+    if (dataRaw is! String || dataRaw.trim().isEmpty) {
+      throw const FormatException('بيانات الصورة في النسخة الاحتياطية غير صالحة');
+    }
+    return BackupImageEntry(
+      id: idRaw,
+      mime: mime,
+      dataB64: dataRaw,
+    );
+  }
 }
 
 class BackupPayload {
@@ -78,6 +95,12 @@ class BackupPayload {
   }
 
   static BackupPayload parse(String rawJson) {
+    if (utf8.encode(rawJson).length > LocalBackupService.maxBackupBytes) {
+      throw const FormatException(
+        'حجم النسخة الاحتياطية يتجاوز الحد المسموح (20 ميجابايت)',
+      );
+    }
+
     final dynamic decoded;
     try {
       decoded = jsonDecode(rawJson);
@@ -96,33 +119,46 @@ class BackupPayload {
     final contacts = <Contact>[];
     for (final item in contactsRaw) {
       if (item is Map<String, dynamic>) {
-        contacts.add(Contact.fromJson(item));
+        contacts.add(Contact.fromRemoteJson(item));
       } else if (item is Map) {
-        contacts.add(Contact.fromJson(Map<String, dynamic>.from(item)));
+        contacts.add(Contact.fromRemoteJson(Map<String, dynamic>.from(item)));
+      } else {
+        throw const FormatException('عنصر جهة اتصال غير صالح في النسخة الاحتياطية');
       }
     }
 
     final txs = <LedgerTransaction>[];
     for (final item in txsRaw) {
+      final LedgerTransaction tx;
       if (item is Map<String, dynamic>) {
-        txs.add(LedgerTransaction.fromJson(item));
+        tx = LedgerTransaction.fromRemoteJson(item);
       } else if (item is Map) {
-        txs.add(LedgerTransaction.fromJson(Map<String, dynamic>.from(item)));
+        tx = LedgerTransaction.fromRemoteJson(Map<String, dynamic>.from(item));
+      } else {
+        throw const FormatException('عنصر معاملة غير صالح في النسخة الاحتياطية');
       }
+      if (!tx.deleted && !BloodEngine.instance.validateAmount(tx.amountPiasters)) {
+        throw const FormatException('قيمة معاملة غير صالحة في النسخة الاحتياطية');
+      }
+      txs.add(tx);
     }
 
     final images = <BackupImageEntry>[];
     final imagesRaw = decoded['images'];
-    if (imagesRaw is List) {
+    if (imagesRaw != null) {
+      if (imagesRaw is! List) {
+        throw const FormatException('قائمة الصور في النسخة الاحتياطية غير صالحة');
+      }
       for (final item in imagesRaw) {
-        final map = item is Map<String, dynamic>
-            ? item
-            : (item is Map ? Map<String, dynamic>.from(item) : null);
-        if (map == null) continue;
-        final entry = BackupImageEntry.fromJson(map);
-        if (entry.id.isNotEmpty && entry.dataB64.isNotEmpty) {
-          images.add(entry);
+        final Map<String, dynamic> map;
+        if (item is Map<String, dynamic>) {
+          map = item;
+        } else if (item is Map) {
+          map = Map<String, dynamic>.from(item);
+        } else {
+          throw const FormatException('عنصر صورة غير صالح في النسخة الاحتياطية');
         }
+        images.add(BackupImageEntry.fromJson(map));
       }
     }
 
@@ -184,10 +220,23 @@ class BackupImportResult {
 }
 
 class LocalBackupService {
-  LocalBackupService({LocalDatabase? db}) : _db = db ?? LocalDatabase.instance;
+  LocalBackupService({
+    LocalDatabase? db,
+    Directory? tempDirOverride,
+  })  : _db = db ?? LocalDatabase.instance,
+        _tempDirOverride = tempDirOverride;
 
+  static const int maxBackupBytes = 20 * 1024 * 1024;
+  static const Set<String> allowedImageMimes = {
+    'image/jpeg',
+    'image/png',
+    'image/webp',
+  };
   static const MethodChannel _channel = MethodChannel('com.kunnash.blood/backup');
+  static const Uuid _uuid = Uuid();
+
   final LocalDatabase _db;
+  final Directory? _tempDirOverride;
 
   static String suggestedFileName(int epochMs) {
     final dt = DateTime.fromMillisecondsSinceEpoch(epochMs);
@@ -200,6 +249,29 @@ class LocalBackupService {
     if (ext == '.png') return 'image/png';
     if (ext == '.webp') return 'image/webp';
     return 'image/jpeg';
+  }
+
+  Future<Directory> _baseTempDir() async {
+    return _tempDirOverride ?? await getTemporaryDirectory();
+  }
+
+  Future<Directory> _backupsTempDir() async {
+    final temp = await _baseTempDir();
+    final dir = Directory(p.join(temp.path, 'shared_backups'));
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+    }
+    return dir;
+  }
+
+  String _encodeAndCheckSize(BackupPayload payload) {
+    final jsonStr = payload.toJsonString();
+    if (utf8.encode(jsonStr).length > maxBackupBytes) {
+      throw const FormatException(
+        'حجم النسخة الاحتياطية يتجاوز الحد المسموح (20 ميجابايت)',
+      );
+    }
+    return jsonStr;
   }
 
   Future<BackupPayload> buildPayload({
@@ -226,6 +298,7 @@ class LocalBackupService {
 
     final images = <BackupImageEntry>[];
     for (final entry in imagePaths.entries) {
+      if (!isSafeAssetId(entry.key)) continue;
       final file = File(entry.value);
       if (!await file.exists()) continue;
       final bytes = await file.readAsBytes();
@@ -261,10 +334,11 @@ class LocalBackupService {
       businessName: businessName,
       currency: currency,
     );
-    final tempDir = await getTemporaryDirectory();
+    final jsonStr = _encodeAndCheckSize(payload);
+    final backupsDir = await _backupsTempDir();
     final suggestedName = suggestedFileName(payload.exportedAtMs);
-    final tempFile = File(p.join(tempDir.path, suggestedName));
-    await tempFile.writeAsString(payload.toJsonString(), flush: true);
+    final tempFile = File(p.join(backupsDir.path, suggestedName));
+    await tempFile.writeAsString(jsonStr, flush: true);
 
     try {
       final savedName = await _channel.invokeMethod<String>(
@@ -306,10 +380,11 @@ class LocalBackupService {
       businessName: businessName,
       currency: currency,
     );
-    final tempDir = await getTemporaryDirectory();
+    final jsonStr = _encodeAndCheckSize(payload);
+    final backupsDir = await _backupsTempDir();
     final fileName = suggestedFileName(payload.exportedAtMs);
-    final tempFile = File(p.join(tempDir.path, fileName));
-    await tempFile.writeAsString(payload.toJsonString(), flush: true);
+    final tempFile = File(p.join(backupsDir.path, fileName));
+    await tempFile.writeAsString(jsonStr, flush: true);
 
     final activeContacts = payload.activeContactsCount;
     final activeTxs = payload.activeTransactionsCount;
@@ -337,6 +412,11 @@ class LocalBackupService {
     if (tempPath == null || tempPath.trim().isEmpty) return null;
     final tempFile = File(tempPath);
     try {
+      if (await tempFile.length() > maxBackupBytes) {
+        throw const FormatException(
+          'حجم النسخة الاحتياطية يتجاوز الحد المسموح (20 ميجابايت)',
+        );
+      }
       final raw = await tempFile.readAsString();
       return BackupPayload.parse(raw);
     } finally {
@@ -349,34 +429,94 @@ class LocalBackupService {
   Future<BackupImportResult> importPayload(
     BackupPayload payload, {
     required BackupImportMode mode,
+    required int tombstoneNowMs,
   }) async {
+    if (mode == BackupImportMode.replace) {
+      final imagesDir = await _db.imagesDirPath;
+      final restoreId = _uuid.v4().replaceAll('-', '');
+      final stagingDir = Directory(p.join(imagesDir, '.staging', restoreId));
+      final stagedEntries = <String, ({String stagedPath, String destPath, String mime})>{};
+
+      if (payload.images.isNotEmpty) {
+        await stagingDir.create(recursive: true);
+      }
+      try {
+        for (final img in payload.images) {
+          if (!isSafeAssetId(img.id)) {
+            throw const FormatException('معرّف الصورة في النسخة الاحتياطية غير صالح');
+          }
+          if (!allowedImageMimes.contains(img.mime.toLowerCase())) {
+            throw const FormatException('نوع الصورة في النسخة الاحتياطية غير مدعوم');
+          }
+          final ext = LocalDatabase.extensionForMime(img.mime);
+          final stagedPath = p.join(stagingDir.path, '${img.id}$ext');
+          final destPath = p.join(imagesDir, '${img.id}$ext');
+          final normDir = p.normalize(imagesDir);
+          final normDest = p.normalize(destPath);
+          if (!normDest.startsWith('$normDir${p.separator}')) {
+            throw const FormatException('مسار الصورة في النسخة الاحتياطية غير صالح');
+          }
+          final bytes = base64Decode(img.dataB64);
+          await File(stagedPath).writeAsBytes(bytes, flush: true);
+          stagedEntries[img.id] = (
+            stagedPath: stagedPath,
+            destPath: destPath,
+            mime: img.mime,
+          );
+        }
+      } catch (_) {
+        if (await stagingDir.exists()) {
+          await stagingDir.delete(recursive: true);
+        }
+        rethrow;
+      }
+
+      final dbImages = stagedEntries.map(
+        (id, val) => MapEntry(id, (destPath: val.destPath, mime: val.mime)),
+      );
+      final removedPaths = await _db.replaceAllFromBackup(
+        contacts: payload.contacts,
+        transactions: payload.transactions,
+        stagedImages: dbImages,
+        tombstoneNowMs: tombstoneNowMs,
+      );
+
+      for (final entry in stagedEntries.values) {
+        final stagedFile = File(entry.stagedPath);
+        if (!await stagedFile.exists()) continue;
+        try {
+          await stagedFile.rename(entry.destPath);
+        } on FileSystemException {
+          await stagedFile.copy(entry.destPath);
+          await stagedFile.delete();
+        }
+      }
+      if (await stagingDir.exists()) {
+        await stagingDir.delete(recursive: true);
+      }
+      await _db.cleanupUnreferencedImages(removedPaths);
+
+      return BackupImportResult(
+        importedContacts: payload.activeContactsCount,
+        importedTransactions: payload.activeTransactionsCount,
+        restoredImages: stagedEntries.length,
+        mode: mode,
+      );
+    }
+
     int importedContacts = 0;
     int importedTransactions = 0;
-
-    if (mode == BackupImportMode.replace) {
-      await _db.clearAllData();
-      for (final c in payload.contacts) {
-        await _db.upsertContact(c.copyWith(synced: false));
-        if (!c.deleted) importedContacts += 1;
-      }
-      for (final t in payload.transactions) {
-        await _db.upsertTransaction(t.copyWith(synced: false));
-        if (!t.deleted) importedTransactions += 1;
-      }
-    } else {
-      for (final c in payload.contacts) {
-        final changed = await _db.mergeRemoteContact(c, markAsSynced: false);
-        if (changed && !c.deleted) importedContacts += 1;
-      }
-      for (final t in payload.transactions) {
-        final changed = await _db.mergeRemoteTransaction(t, markAsSynced: false);
-        if (changed && !t.deleted) importedTransactions += 1;
-      }
+    for (final c in payload.contacts) {
+      final changed = await _db.mergeRemoteContact(c, markAsSynced: false);
+      if (changed && !c.deleted) importedContacts += 1;
+    }
+    for (final t in payload.transactions) {
+      final changed = await _db.mergeRemoteTransaction(t, markAsSynced: false);
+      if (changed && !t.deleted) importedTransactions += 1;
     }
 
     int restoredImages = 0;
     for (final img in payload.images) {
-      if (img.id.isEmpty || img.dataB64.isEmpty) continue;
       await _db.saveDownloadedImage(
         img.id,
         img.mime,
@@ -392,5 +532,45 @@ class LocalBackupService {
       restoredImages: restoredImages,
       mode: mode,
     );
+  }
+
+  /// Removes stale temporary files older than 24h in `shared_backups/` and
+  /// `shared_receipts/`, plus staging directories older than 1h in `.staging/`.
+  Future<void> cleanupStaleTempFiles() async {
+    final now = DateTime.now();
+    final temp = await _baseTempDir();
+    final cutoffFiles = now.subtract(const Duration(hours: 24));
+    for (final sub in const ['shared_backups', 'shared_receipts']) {
+      final dir = Directory(p.join(temp.path, sub));
+      if (!await dir.exists()) continue;
+      await for (final entity in dir.list()) {
+        if (entity is! File) continue;
+        try {
+          final stat = await entity.stat();
+          if (stat.modified.isBefore(cutoffFiles)) {
+            await entity.delete();
+          }
+        } catch (_) {
+          // Ignore individual file errors during housekeeping.
+        }
+      }
+    }
+
+    final imagesDir = await _db.imagesDirPath;
+    final stagingRoot = Directory(p.join(imagesDir, '.staging'));
+    if (await stagingRoot.exists()) {
+      final cutoffStaging = now.subtract(const Duration(hours: 1));
+      await for (final entity in stagingRoot.list()) {
+        if (entity is! Directory) continue;
+        try {
+          final stat = await entity.stat();
+          if (stat.modified.isBefore(cutoffStaging)) {
+            await entity.delete(recursive: true);
+          }
+        } catch (_) {
+          // Ignore individual directory errors during housekeeping.
+        }
+      }
+    }
   }
 }

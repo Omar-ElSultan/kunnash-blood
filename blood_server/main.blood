@@ -1,14 +1,11 @@
 namespace blood_server
 
-priv fn add_cors(move resp: http.Response) -> http.Response {
-    resp
-        .with_header("Access-Control-Allow-Origin", "*")
-        .with_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        .with_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+priv fn json_err(status: u16, msg: str) -> http.Response {
+    http.Response.json(status, ErrorBody { ok: false, error: msg.clone() })
 }
 
-priv fn json_err(status: u16, msg: str) -> http.Response {
-    add_cors(http.Response.json(status, ErrorBody { ok: false, error: msg.clone() }))
+priv fn is_authorized(req: http.Request, expected_token: str) -> bool {
+    is_authorized_bearer(req.bearer(), expected_token)
 }
 
 priv fn extract_query_param(raw_query: str, key: str) -> str {
@@ -25,39 +22,41 @@ priv fn extract_query_param(raw_query: str, key: str) -> str {
     ""
 }
 
-priv layer KunnashApp(state_lock: std.sync.Shared<std.sync.Mutex<StoreState>>): http.App needs { std.sys.Fs, std.sys.Clock } {
+priv layer KunnashApp(
+    store_lock: std.sync.Shared<std.sync.Mutex<StoreConfig>>,
+    auth_token: str,
+): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/api/health", 1)?
-        b.add(.Options, "/api/health", 91)?
         b.add(.Post, "/api/sync", 2)?
-        b.add(.Options, "/api/sync", 92)?
         b.add(.Get, "/api/contacts", 3)?
-        b.add(.Options, "/api/contacts", 93)?
         b.add(.Get, "/api/transactions", 4)?
-        b.add(.Options, "/api/transactions", 94)?
         b.add(.Post, "/api/uploads/{id}", 5)?
         b.add(.Get, "/api/uploads/{id}", 6)?
-        b.add(.Options, "/api/uploads/{id}", 95)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        if req.method() is .Options {
-            return add_cors(http.Response.no_content())
-        }
         if http.unmatched_response(req) is .Some(answer) {
-            return add_cors(answer)
+            return answer
         }
 
-        match req.route_id() {
-            91 | 92 | 93 | 94 | 95 => add_cors(http.Response.no_content())
-            1 => {
-                add_cors(http.Response.json(200, HealthResponse {
-                    ok: true,
-                    service: "kunnash-blood-server",
-                    version: "1.0.0",
-                }))
+        let route = req.route_id()
+        if route == 1 {
+            return http.Response.json(200, HealthResponse {
+                ok: true,
+                service: "kunnash-blood-server",
+                version: "1.0.0",
+            })
+        }
+
+        if route >= 2 && route <= 6 {
+            if !is_authorized(req, auth_token) {
+                return json_err(401, "unauthorized")
             }
+        }
+
+        match route {
             2 => {
                 let body_str = std.text.from_utf8_slice(req.body_bytes()) catch {
                     std.Malformed { .. } => return json_err(400, "invalid utf-8 body")
@@ -66,45 +65,71 @@ priv layer KunnashApp(state_lock: std.sync.Shared<std.sync.Mutex<StoreState>>): 
                     std.json.Bad { .. } => return json_err(400, "invalid sync json payload")
                 }
                 let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000
-                let res_tuple: (SyncResponse, bool, str) = std.sync.Shared.with_mutex(state_lock, { mut st =>
-                    let counts = merge_sync(mut st, sync_req.contacts, sync_req.transactions)
-                    let persist_err: str = ""
-                    let persisted = true
-                    persist_store(st) catch {
-                        e => {
-                            persisted = false
-                            persist_err = bsqlite.error_text(e)
-                        }
+                let res: Result<SyncResponse, str> = std.sync.Shared.with_mutex(store_lock, { cfg =>
+                    let db = open_db(cfg.db_path) catch {
+                        e => return .Err(bsqlite.error_text(e))
                     }
-                    let resp = SyncResponse {
-                        server_time_ms: now_ms,
-                        contacts: contacts_since(st, sync_req.since_ms),
-                        transactions: txs_since(st, sync_req.since_ms),
-                        applied_contacts: counts.0,
-                        applied_transactions: counts.1,
+                    defer {
+                        bsqlite.Database.close(move db)
                     }
-                    (resp, persisted, persist_err)
+                    let resp = merge_sync_db(mut db, sync_req, now_ms) catch {
+                        e => return .Err(bsqlite.error_text(e))
+                    }
+                    .Ok(resp)
                 })
-                if !res_tuple.1 {
-                    return json_err(500, "persist failed: ${res_tuple.2}")
+                match res {
+                    .Ok(resp) => http.Response.json(200, resp)
+                    .Err(err_msg) => {
+                        std.sys.Stdio.eprintln("sync storage error: $err_msg")
+                        json_err(500, "internal storage error")
+                    }
                 }
-                add_cors(http.Response.json(200, res_tuple.0))
             }
             3 => {
-                let views = std.sync.Shared.with_mutex(state_lock, { st =>
-                    build_contact_views(st)
+                let res: Result<Vec<ContactView>, str> = std.sync.Shared.with_mutex(store_lock, { cfg =>
+                    let db = open_db(cfg.db_path) catch {
+                        e => return .Err(bsqlite.error_text(e))
+                    }
+                    defer {
+                        bsqlite.Database.close(move db)
+                    }
+                    let views = build_contact_views_db(mut db) catch {
+                        e => return .Err(bsqlite.error_text(e))
+                    }
+                    .Ok(views)
                 })
-                add_cors(http.Response.json(200, views))
+                match res {
+                    .Ok(views) => http.Response.json(200, views)
+                    .Err(err_msg) => {
+                        std.sys.Stdio.eprintln("contacts storage error: $err_msg")
+                        json_err(500, "internal storage error")
+                    }
+                }
             }
             4 => {
                 let q_str = std.text.from_utf8_slice(req.query()) catch {
                     std.Malformed { .. } => ""
                 }
                 let cid = extract_query_param(q_str, "contact_id")
-                let txs = std.sync.Shared.with_mutex(state_lock, { st =>
-                    list_active_txs(st, cid)
+                let res: Result<Vec<LedgerTx>, str> = std.sync.Shared.with_mutex(store_lock, { cfg =>
+                    let db = open_db(cfg.db_path) catch {
+                        e => return .Err(bsqlite.error_text(e))
+                    }
+                    defer {
+                        bsqlite.Database.close(move db)
+                    }
+                    let txs = list_active_txs_db(mut db, cid) catch {
+                        e => return .Err(bsqlite.error_text(e))
+                    }
+                    .Ok(txs)
                 })
-                add_cors(http.Response.json(200, txs))
+                match res {
+                    .Ok(txs) => http.Response.json(200, txs)
+                    .Err(err_msg) => {
+                        std.sys.Stdio.eprintln("transactions storage error: $err_msg")
+                        json_err(500, "internal storage error")
+                    }
+                }
             }
             5 => {
                 let id = req.param(0) ?? ""
@@ -120,7 +145,10 @@ priv layer KunnashApp(state_lock: std.sync.Shared<std.sync.Mutex<StoreState>>): 
                 if up_req.data_b64.is_empty() {
                     return json_err(400, "data_b64 is required")
                 }
-                let uploads_dir = std.sync.Shared.with_mutex(state_lock, { st => st.uploads_dir.clone() })
+                if up_req.data_b64.len() > 12 * 1024 * 1024 {
+                    return json_err(413, "upload exceeds maximum size")
+                }
+                let uploads_dir = std.sync.Shared.with_mutex(store_lock, { cfg => cfg.uploads_dir.clone() })
                 let rec = UploadRecord {
                     id: id.clone(),
                     mime: if up_req.mime.is_empty() { "image/jpeg" } else { up_req.mime.clone() },
@@ -128,26 +156,34 @@ priv layer KunnashApp(state_lock: std.sync.Shared<std.sync.Mutex<StoreState>>): 
                 }
                 let encoded = std.json.encode(rec)
                 let path = std.path.join(uploads_dir, "$id.json")
+                let save_err: str = ""
                 let save_ok = true
                 std.sys.Fs.make_dir_all(uploads_dir) catch {
-                    std.sys.IoError { .. } => save_ok = false
+                    e => {
+                        save_ok = false
+                        save_err = "$e"
+                    }
                 }
                 if save_ok {
                     std.sys.Fs.write(path, std.bytes.of_str(encoded)) catch {
-                        std.sys.IoError { .. } => save_ok = false
+                        e => {
+                            save_ok = false
+                            save_err = "$e"
+                        }
                     }
                 }
                 if !save_ok {
-                    return json_err(500, "failed to save upload")
+                    std.sys.Stdio.eprintln("upload write error ($id): $save_err")
+                    return json_err(500, "internal storage error")
                 }
-                add_cors(http.Response.json(200, UploadAck { ok: true, id: id }))
+                http.Response.json(200, UploadAck { ok: true, id: id })
             }
             6 => {
                 let id = req.param(0) ?? ""
                 if !is_safe_upload_id(id) {
                     return json_err(400, "invalid upload id")
                 }
-                let uploads_dir = std.sync.Shared.with_mutex(state_lock, { st => st.uploads_dir.clone() })
+                let uploads_dir = std.sync.Shared.with_mutex(store_lock, { cfg => cfg.uploads_dir.clone() })
                 let path = std.path.join(uploads_dir, "$id.json")
                 let exists = std.sys.Fs.exists(path) ?? false
                 let read_failed = false
@@ -168,14 +204,12 @@ priv layer KunnashApp(state_lock: std.sync.Shared<std.sync.Mutex<StoreState>>): 
                 }
                 match found_json {
                     .Some(raw) => {
-                        add_cors(
-                            http.Response.text(200, raw).with_content_type("application/json; charset=utf-8")
-                        )
+                        http.Response.text(200, raw).with_content_type("application/json; charset=utf-8")
                     }
                     .None => json_err(404, "upload not found")
                 }
             }
-            _ => add_cors(http.Response.status(404))
+            _ => http.Response.status(404)
         }
     }
 }
@@ -193,6 +227,16 @@ pub fn main() -> u8 {
         let data_dir = std.sys.Env.var("KUNNASH_DATA_DIR") ?? "data"
         let uploads_dir = std.path.join(data_dir, "uploads")
         let db_path = std.path.join(data_dir, "kunnash.db")
+        let auth_token = std.sys.Env.var("KUNNASH_AUTH_TOKEN") ?? ""
+        let bind_all = (std.sys.Env.var("KUNNASH_BIND_ALL") ?? "") == "1"
+        let allow_unauth = (std.sys.Env.var("KUNNASH_ALLOW_UNAUTHENTICATED") ?? "") == "1"
+
+        if bind_all && auth_token.is_empty() && !allow_unauth {
+            std.sys.Stdio.eprintln(
+                "refusing to bind 0.0.0.0 without KUNNASH_AUTH_TOKEN (set KUNNASH_ALLOW_UNAUTHENTICATED=1 to override)"
+            )
+            return 1
+        }
 
         std.sys.Fs.make_dir_all(uploads_dir) catch {
             e => {
@@ -201,20 +245,60 @@ pub fn main() -> u8 {
             }
         }
 
-        let initial_state = load_store(db_path, uploads_dir) catch {
+        let db = open_db(db_path) catch {
             e => {
                 std.sys.Stdio.eprintln("failed to open sqlite db: ${bsqlite.error_text(e)}")
                 return 1
             }
         }
-        let shared_state = std.sync.Shared.new_mutex<StoreState>(initial_state)
-        defer { std.sync.Shared.release_mutex(move shared_state) }
+        let schema_ok = true
+        let schema_err = ""
+        ensure_schema(mut db) catch {
+            bsqlite.Error.Io
+            | bsqlite.Error.Truncated
+            | bsqlite.Error.Corrupt
+            | bsqlite.Error.InvalidHeader
+            | bsqlite.Error.Unsupported
+            | bsqlite.Error.Sql { .. }
+            | bsqlite.Error.NotFound
+            | bsqlite.Error.Usage
+            | bsqlite.Error.Ambiguous
+            | bsqlite.Error.IntegerOverflow
+            | bsqlite.Error.ResourceLimit
+            | bsqlite.Error.Full
+            | bsqlite.Error.BrokenPipe
+            | bsqlite.Error.Busy
+            | bsqlite.Error.Constraint
+            | bsqlite.Error.Mismatch
+            | bsqlite.Error.Transaction => {
+                schema_ok = false
+                schema_err = "sqlite schema migration error"
+            }
+            std.os.Errno { .. } => {
+                schema_ok = false
+                schema_err = "os entropy error"
+            }
+        }
+        bsqlite.Database.close(move db)
+        if !schema_ok {
+            std.sys.Stdio.eprintln("failed to initialize schema: $schema_err")
+            return 1
+        }
 
-        std.sys.Stdio.eprintln("kunnash-blood-server listening on 0.0.0.0:$port (db=$db_path)")
+        let cfg_store = StoreConfig {
+            db_path: db_path.clone(),
+            uploads_dir: uploads_dir.clone(),
+        }
+        let shared_store = std.sync.Shared.new_mutex<StoreConfig>(cfg_store)
+        defer { std.sync.Shared.release_mutex(move shared_store) }
+
+        let bind_addr = if bind_all { http.ANY_ADDR } else { http.LOOPBACK }
+        let bind_label = if bind_all { "0.0.0.0" } else { "127.0.0.1" }
+        std.sys.Stdio.eprintln("kunnash-blood-server listening on $bind_label:$port (db=$db_path)")
         let cfg = http.Config { max_body: 16 * 1024 * 1024 }
-        let opts = http.ServeOptions { addr: http.ANY_ADDR, config: cfg }
+        let opts = http.ServeOptions { addr: bind_addr, config: cfg }
 
-        provide { KunnashApp(shared_state) } {
+        provide { KunnashApp(shared_store, auth_token) } {
             http.serve_with(port, opts, { _ => .Continue }) catch {
                 std.sys.IoError { kind, path } => {
                     std.sys.Stdio.eprintln("server io error: $kind ($path)")

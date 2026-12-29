@@ -1,0 +1,25 @@
+{
+  "validate_amount": [
+    { "amount": 0, "expected": false },
+    { "amount": -1, "expected": false },
+    { "amount": 1, "expected": true },
+    { "amount": 99999999999, "expected": true },
+    { "amount": 100000000000, "expected": false }
+  ],
+  "lww_winner": [
+    { "local_ms": 100, "remote_ms": 200, "local_deleted": false, "remote_deleted": false, "expected": 2 },
+    { "local_ms": 300, "remote_ms": 200, "local_deleted": false, "remote_deleted": false, "expected": 1 },
+    { "local_ms": 200, "remote_ms": 200, "local_deleted": false, "remote_deleted": true, "expected": 2 },
+    { "local_ms": 200, "remote_ms": 200, "local_deleted": true, "remote_deleted": false, "expected": 1 },
+    { "local_ms": 200, "remote_ms": 200, "local_deleted": false, "remote_deleted": false, "expected": 0 }
+  ],
+  "is_safe_asset_id": [
+    { "id": "img_abc-123_XYZ", "expected": true },
+    { "id": "", "expected": false },
+    { "id": "../secret", "expected": false },
+    { "id": "a/b", "expected": false },
+    { "id": "a\\b", "expected": false },
+    { "id": "id space", "expected": false },
+    { "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "expected": false }
+  ]
+}

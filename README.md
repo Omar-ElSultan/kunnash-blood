@@ -49,10 +49,10 @@ flowchart TB
     end
 
     subgraph Data["Local Persistence & Sync"]
-        DB["LocalDb (sqflite)<br/>SQLite offline store"]
-        Sync["SyncClient (HTTP)<br/>blood_server/ (Blood + bsqlite)"]
-        Drive["GoogleDriveClient<br/>(Drive REST v3 appDataFolder)"]
-        Backup["LocalBackupService<br/>(JSON + base64 images)"]
+        DB["LocalDatabase (sqflite v4 WAL)<br/>SQLite offline store"]
+        Sync["SyncClient (HTTP + Bearer)<br/>blood_server/ (Blood + bsqlite)"]
+        Drive["GoogleDriveClient<br/>(per-device JSON, appDataFolder)"]
+        Backup["LocalBackupService<br/>(JSON + base64, 20 MiB cap)"]
     end
 
     subgraph Android["Native Android (Kotlin)"]
@@ -136,8 +136,22 @@ When running the optional self-hosted sync server (`blood_server/`), it listens 
 
 Inside the app (**Settings & Sync**), configure the server URL:
 - **Android Emulator:** `http://10.0.2.2:8080`
-- **Physical Device (same Wi-Fi):** `http://<YOUR_LAN_IP>:8080`
-- **Production Deployment:** Your hosted HTTPS endpoint
+- **Physical Device (local USB dev):** Run `adb reverse tcp:8080 tcp:8080` and use `http://127.0.0.1:8080`
+- **Production Deployment:** Your HTTPS endpoint behind a TLS reverse proxy (Caddy/Nginx). Plain LAN HTTP is blocked in Android release builds via `network_security_config.xml`.
+
+### Blood Server Environment Variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `KUNNASH_PORT` | `8080` | TCP port to listen on. |
+| `KUNNASH_DATA_DIR` | `data` | Directory holding `kunnash.db` and `uploads/`. |
+| `KUNNASH_AUTH_TOKEN` | `""` | Bearer token required on all endpoints except `GET /api/health`. |
+| `KUNNASH_BIND_ALL` | `""` | Set to `1` to bind `0.0.0.0` instead of loopback `127.0.0.1`. |
+| `KUNNASH_ALLOW_UNAUTHENTICATED` | `""` | Must be `1` to allow `KUNNASH_BIND_ALL=1` without `KUNNASH_AUTH_TOKEN` (not recommended). |
+
+### Local Backup Limit
+
+Exported and imported local JSON backups (`LocalBackupService`) are capped symmetrically at **20 MiB**. Oversized archives are rejected before loading into memory or modifying SQLite.
 
 ---
 
@@ -161,7 +175,7 @@ flutter test
 flutter build apk --release
 ```
 
-> **Note:** `android/app/build.gradle.kts` signs release builds with the debug key by default for direct testing/sideloading. Configure a private keystore (`key.properties`) before publishing to Google Play.
+> **Note:** Configure a private keystore (`android_app/android/key.properties`) for production release builds. Local builds without `key.properties` emit a warning and fall back to debug signing; CI builds fail fast when `CI=true` or `KUNNASH_REQUIRE_RELEASE_SIGNING=1`.
 
 ### Rebuild the Blood Core (Optional — WSL Ubuntu)
 

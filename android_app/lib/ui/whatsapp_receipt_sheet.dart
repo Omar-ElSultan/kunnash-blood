@@ -56,8 +56,12 @@ class _WhatsAppReceiptSheetState extends State<WhatsAppReceiptSheet> {
       }
 
       final cacheDir = await getTemporaryDirectory();
+      final receiptsDir = Directory(p.join(cacheDir.path, 'shared_receipts'));
+      if (!await receiptsDir.exists()) {
+        await receiptsDir.create(recursive: true);
+      }
       final ts = DateTime.now().millisecondsSinceEpoch;
-      final file = File(p.join(cacheDir.path, 'kunnash_receipt_$ts.png'));
+      final file = File(p.join(receiptsDir.path, 'kunnash_receipt_$ts.png'));
       await file.writeAsBytes(byteData.buffer.asUint8List(), flush: true);
 
       final s = widget.summary;
@@ -65,8 +69,8 @@ class _WhatsAppReceiptSheetState extends State<WhatsAppReceiptSheet> {
       final gaveStr = MoneyFormatter.format(s.totalGiven, currency: widget.currency);
       final tookStr = MoneyFormatter.format(s.totalReceived, currency: widget.currency);
       final stateText = s.balanceStatus > 0
-          ? 'المطلوب منكم: $netStr'
-          : (s.balanceStatus < 0 ? 'الرصيد لكم: $netStr' : 'الحساب متصفي (0)');
+          ? 'المطلوب سداده: $netStr'
+          : (s.balanceStatus < 0 ? 'رصيد لكم لدينا: $netStr' : 'الحساب متصفي (0)');
       final message = 'كشف حساب من ${widget.businessName}\n'
           'الاسم: ${s.contact.name}\n'
           'أعطيناكم: $gaveStr\n'
@@ -110,8 +114,8 @@ class _WhatsAppReceiptSheetState extends State<WhatsAppReceiptSheet> {
         ? KunnashColors.red
         : (isPayable ? KunnashColors.green : KunnashColors.primary);
     final statusTitle = isReceivable
-        ? 'المتبقي عليك (لك عندنا)'
-        : (isPayable ? 'رصيد لك' : 'الحساب متصفي');
+        ? 'المطلوب سداده'
+        : (isPayable ? 'رصيد لكم لدينا' : 'الحساب متصفي');
 
     return SafeArea(
       child: Padding(

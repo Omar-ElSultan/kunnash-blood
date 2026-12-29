@@ -1,5 +1,11 @@
 import 'package:intl/intl.dart';
 
+final RegExp _safeAssetIdRegex = RegExp(r'^[A-Za-z0-9_-]{1,96}$');
+
+/// Validates that an asset/image/device identifier contains only safe ASCII
+/// characters (`A-Z`, `a-z`, `0-9`, `_`, `-`) with length 1..=96.
+bool isSafeAssetId(String id) => _safeAssetIdRegex.hasMatch(id);
+
 enum LedgerType {
   customer('customer', 'دفتر العملاء', 'عميل'),
   supplier('supplier', 'دفتر الموردين', 'مورد');
@@ -142,7 +148,41 @@ class Contact {
             : ((m['synced'] as num?)?.toInt() ?? 0) != 0,
       );
 
-  factory Contact.fromJson(Map<String, dynamic> m) => Contact.fromDbMap(m);
+  factory Contact.fromRemoteJson(Map<String, dynamic> m) {
+    final idRaw = m['id'];
+    if (idRaw is! String || idRaw.trim().isEmpty) {
+      throw const FormatException('Invalid contact id');
+    }
+    final ledgerRaw = m['ledger_type'];
+    if (ledgerRaw != null && ledgerRaw != 'customer' && ledgerRaw != 'supplier') {
+      throw const FormatException('Invalid ledger_type');
+    }
+    final avatarIdRaw = m['avatar_image_id'];
+    if (avatarIdRaw != null && avatarIdRaw is! String) {
+      throw const FormatException('Invalid avatar_image_id');
+    }
+    final avatarImageId = (avatarIdRaw as String?) ?? '';
+    if (avatarImageId.isNotEmpty && !isSafeAssetId(avatarImageId)) {
+      throw const FormatException('Invalid avatar_image_id');
+    }
+    return Contact(
+      id: idRaw,
+      ledgerType: LedgerType.fromWire((ledgerRaw as String?) ?? 'customer'),
+      name: m['name'] is String ? (m['name'] as String) : '',
+      phone: m['phone'] is String ? (m['phone'] as String) : '',
+      createdAtMs: (m['created_at_ms'] as num?)?.toInt() ?? 0,
+      updatedAtMs: (m['updated_at_ms'] as num?)?.toInt() ?? 0,
+      deleted: (m['deleted'] is bool)
+          ? (m['deleted'] as bool)
+          : ((m['deleted'] as num?)?.toInt() ?? 0) != 0,
+      avatarPreset: m['avatar_preset'] is String ? (m['avatar_preset'] as String) : '',
+      avatarImageId: avatarImageId,
+      avatarImagePath: '',
+      synced: false,
+    );
+  }
+
+  factory Contact.fromJson(Map<String, dynamic> m) => Contact.fromRemoteJson(m);
 }
 
 class LedgerTransaction {
@@ -164,6 +204,8 @@ class LedgerTransaction {
   final String id;
   final String contactId;
   final TxDirection direction;
+
+  /// Monetary amount in minor units (piasters); valid range is `1..=99_999_999_999`.
   final int amountPiasters;
   final String note;
   final String imageId;
@@ -253,7 +295,47 @@ class LedgerTransaction {
             : ((m['synced'] as num?)?.toInt() ?? 0) != 0,
       );
 
-  factory LedgerTransaction.fromJson(Map<String, dynamic> m) => LedgerTransaction.fromDbMap(m);
+  factory LedgerTransaction.fromRemoteJson(Map<String, dynamic> m) {
+    final idRaw = m['id'];
+    if (idRaw is! String || idRaw.trim().isEmpty) {
+      throw const FormatException('Invalid transaction id');
+    }
+    final contactIdRaw = m['contact_id'];
+    if (contactIdRaw is! String || contactIdRaw.trim().isEmpty) {
+      throw const FormatException('Invalid transaction contact_id');
+    }
+    final dirRaw = m['direction'];
+    if (dirRaw != null && dirRaw != 'gave' && dirRaw != 'took') {
+      throw const FormatException('Invalid direction');
+    }
+    final imageIdRaw = m['image_id'];
+    if (imageIdRaw != null && imageIdRaw is! String) {
+      throw const FormatException('Invalid image_id');
+    }
+    final imageId = (imageIdRaw as String?) ?? '';
+    if (imageId.isNotEmpty && !isSafeAssetId(imageId)) {
+      throw const FormatException('Invalid image_id');
+    }
+    return LedgerTransaction(
+      id: idRaw,
+      contactId: contactIdRaw,
+      direction: TxDirection.fromWire((dirRaw as String?) ?? 'gave'),
+      amountPiasters: (m['amount_piasters'] as num?)?.toInt() ?? 0,
+      note: m['note'] is String ? (m['note'] as String) : '',
+      imageId: imageId,
+      imagePath: '',
+      occurredAtMs: (m['occurred_at_ms'] as num?)?.toInt() ?? 0,
+      createdAtMs: (m['created_at_ms'] as num?)?.toInt() ?? 0,
+      updatedAtMs: (m['updated_at_ms'] as num?)?.toInt() ?? 0,
+      deleted: (m['deleted'] is bool)
+          ? (m['deleted'] as bool)
+          : ((m['deleted'] as num?)?.toInt() ?? 0) != 0,
+      synced: false,
+    );
+  }
+
+  factory LedgerTransaction.fromJson(Map<String, dynamic> m) =>
+      LedgerTransaction.fromRemoteJson(m);
 }
 
 class ContactSummary {
@@ -272,6 +354,8 @@ class ContactSummary {
   final int totalGiven;
   final int totalReceived;
   final int netBalance;
+
+  /// `1` (receivable / `لك`), `-1` (payable / `عليك`), or `0` (settled / `متصفي`).
   final int balanceStatus;
   final int txCount;
   final int lastActivityMs;

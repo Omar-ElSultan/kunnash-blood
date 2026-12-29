@@ -1,11 +1,12 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:http/http.dart' as http;
 
-import '../core/blood_engine.dart';
 import '../models/ledger_models.dart';
 import 'local_db.dart';
+import 'media_sync_helper.dart';
 
 enum SyncProviderMode {
   googleDrive('google_drive', 'حساب جوجل (Google Drive)'),
@@ -35,24 +36,42 @@ enum SyncStatus {
 class SyncResult {
   const SyncResult({
     required this.ok,
+    bool? recordsOk,
     required this.serverTimeMs,
+    this.serverSeq = 0,
+    this.serverEpoch = '',
+    this.serverEpochChanged = false,
+    this.maxRemoteUpdatedAtMs = 0,
     required this.pushedContacts,
     required this.pushedTransactions,
     required this.pulledContacts,
     required this.pulledTransactions,
     required this.uploadedImages,
     required this.downloadedImages,
+    this.failedImageUploads = 0,
+    this.mediaError,
+    this.syncedContactVersions = const {},
+    this.syncedTxVersions = const {},
     this.errorMessage,
-  });
+  }) : recordsOk = recordsOk ?? ok;
 
   final bool ok;
+  final bool recordsOk;
   final int serverTimeMs;
+  final int serverSeq;
+  final String serverEpoch;
+  final bool serverEpochChanged;
+  final int maxRemoteUpdatedAtMs;
   final int pushedContacts;
   final int pushedTransactions;
   final int pulledContacts;
   final int pulledTransactions;
   final int uploadedImages;
   final int downloadedImages;
+  final int failedImageUploads;
+  final String? mediaError;
+  final Map<String, int> syncedContactVersions;
+  final Map<String, int> syncedTxVersions;
   final String? errorMessage;
 }
 
@@ -70,6 +89,18 @@ class SyncClient {
     return trimmed;
   }
 
+  Map<String, String> _headers(String authToken, {bool json = false}) {
+    final map = <String, String>{};
+    if (json) {
+      map['Content-Type'] = 'application/json; charset=utf-8';
+    }
+    final trimmed = authToken.trim();
+    if (trimmed.isNotEmpty) {
+      map['Authorization'] = 'Bearer $trimmed';
+    }
+    return map;
+  }
+
   Future<bool> checkHealth(String serverUrl) async {
     final base = _normalizeBaseUrl(serverUrl);
     if (base.isEmpty) return false;
@@ -85,6 +116,8 @@ class SyncClient {
     required String serverUrl,
     required String deviceId,
     required int sinceMs,
+    int sinceSeq = 0,
+    String authToken = '',
     required List<Contact> contacts,
     required List<LedgerTransaction> transactions,
   }) async {
@@ -92,13 +125,14 @@ class SyncClient {
     final payload = {
       'device_id': deviceId,
       'since_ms': sinceMs,
+      'since_seq': sinceSeq,
       'contacts': contacts.map((c) => c.toJson()).toList(),
       'transactions': transactions.map((t) => t.toJson()).toList(),
     };
     final resp = await _http
         .post(
           Uri.parse('$base/api/sync'),
-          headers: {'Content-Type': 'application/json; charset=utf-8'},
+          headers: _headers(authToken, json: true),
           body: utf8.encode(jsonEncode(payload)),
         )
         .timeout(const Duration(seconds: 20));
@@ -113,6 +147,7 @@ class SyncClient {
     required String imageId,
     required String mime,
     required List<int> bytes,
+    String authToken = '',
   }) async {
     final base = _normalizeBaseUrl(serverUrl);
     final body = jsonEncode({
@@ -122,7 +157,7 @@ class SyncClient {
     final resp = await _http
         .post(
           Uri.parse('$base/api/uploads/$imageId'),
-          headers: {'Content-Type': 'application/json; charset=utf-8'},
+          headers: _headers(authToken, json: true),
           body: utf8.encode(body),
         )
         .timeout(const Duration(seconds: 30));
@@ -132,10 +167,14 @@ class SyncClient {
   Future<Map<String, String>?> downloadImage({
     required String serverUrl,
     required String imageId,
+    String authToken = '',
   }) async {
     final base = _normalizeBaseUrl(serverUrl);
     final resp = await _http
-        .get(Uri.parse('$base/api/uploads/$imageId'))
+        .get(
+          Uri.parse('$base/api/uploads/$imageId'),
+          headers: _headers(authToken),
+        )
         .timeout(const Duration(seconds: 30));
     if (resp.statusCode != 200) return null;
     final data = jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
@@ -166,54 +205,68 @@ class SyncService {
     required String serverUrl,
     required String deviceId,
     required int lastSyncMs,
+    int lastSyncSeq = 0,
+    String authToken = '',
+    String expectedServerEpoch = '',
   }) async {
     try {
-      // 1. Upload pending note images first so remote devices can download them.
-      final pendingUploads = await _db.getPendingUploads();
-      int uploadedImages = 0;
-      for (final row in pendingUploads) {
-        final imageId = row['image_id'] as String;
-        final localPath = row['local_path'] as String;
-        final mime = row['mime'] as String? ?? 'image/jpeg';
-        final file = File(localPath);
-        if (!await file.exists()) {
-          await _db.markImageUploaded(imageId);
-          continue;
-        }
-        final bytes = await file.readAsBytes();
-        final ok = await _client.uploadImage(
-          serverUrl: serverUrl,
-          imageId: imageId,
-          mime: mime,
-          bytes: bytes,
-        );
-        if (ok) {
-          await _db.markImageUploaded(imageId);
-          uploadedImages += 1;
-        }
-      }
+      // 1. Load dirty local records and capture transmitted versions.
+      final localContacts = await _db.getUnsyncedContacts();
+      final localTxs = await _db.getUnsyncedTransactions();
+      final pushedContactVersions = <String, int>{
+        for (final c in localContacts) c.id: c.updatedAtMs,
+      };
+      final pushedTxVersions = <String, int>{
+        for (final t in localTxs) t.id: t.updatedAtMs,
+      };
 
-      // 2. Push local changes (all updated since lastSyncMs) and pull remote delta.
-      final localContacts = await _db.getContactsUpdatedSince(lastSyncMs);
-      final localTxs = await _db.getTransactionsUpdatedSince(lastSyncMs);
-
+      // 2. Push dirty rows and pull remote delta via monotonic sync_seq cursor.
       final response = await _client.pushAndPull(
         serverUrl: serverUrl,
         deviceId: deviceId,
         sinceMs: lastSyncMs,
+        sinceSeq: lastSyncSeq,
+        authToken: authToken,
         contacts: localContacts,
         transactions: localTxs,
       );
 
       final serverTimeMs = (response['server_time_ms'] as num?)?.toInt() ??
           DateTime.now().millisecondsSinceEpoch;
+      final serverSeq = (response['server_seq'] as num?)?.toInt() ?? 0;
+      final serverEpoch = response['store_epoch'] as String? ?? '';
+
+      // 3. Detect server database reset before merging or committing cursors.
+      final serverEpochChanged = expectedServerEpoch.isNotEmpty &&
+          serverEpoch.isNotEmpty &&
+          expectedServerEpoch != serverEpoch;
+      if (serverEpochChanged) {
+        return SyncResult(
+          ok: false,
+          recordsOk: false,
+          serverTimeMs: lastSyncMs,
+          serverSeq: 0,
+          serverEpoch: serverEpoch,
+          serverEpochChanged: true,
+          pushedContacts: 0,
+          pushedTransactions: 0,
+          pulledContacts: 0,
+          pulledTransactions: 0,
+          uploadedImages: 0,
+          downloadedImages: 0,
+        );
+      }
+
       final remoteContactsRaw = (response['contacts'] as List?) ?? const [];
       final remoteTxsRaw = (response['transactions'] as List?) ?? const [];
+      int maxRemoteUpdatedAtMs = 0;
 
       int pulledContacts = 0;
       for (final item in remoteContactsRaw) {
         if (item is Map<String, dynamic>) {
-          final changed = await _db.mergeRemoteContact(Contact.fromJson(item));
+          final remote = Contact.fromRemoteJson(item);
+          maxRemoteUpdatedAtMs = math.max(maxRemoteUpdatedAtMs, remote.updatedAtMs);
+          final changed = await _db.mergeRemoteContact(remote);
           if (changed) pulledContacts += 1;
         }
       }
@@ -221,58 +274,85 @@ class SyncService {
       int pulledTxs = 0;
       for (final item in remoteTxsRaw) {
         if (item is Map<String, dynamic>) {
-          final changed = await _db.mergeRemoteTransaction(LedgerTransaction.fromJson(item));
+          final remote = LedgerTransaction.fromRemoteJson(item);
+          maxRemoteUpdatedAtMs = math.max(maxRemoteUpdatedAtMs, remote.updatedAtMs);
+          final changed = await _db.mergeRemoteTransaction(remote);
           if (changed) pulledTxs += 1;
         }
       }
 
-      // 3. Download any missing image attachments referenced by transactions or contact avatars.
-      int downloadedImages = 0;
-      final neededIds = <String>{};
-      final allTxs = await _db.getAllTransactions();
-      for (final tx in allTxs) {
-        if (tx.imageId.isEmpty) continue;
-        final needsDownload = tx.imagePath.isEmpty || !await File(tx.imagePath).exists();
-        if (needsDownload) neededIds.add(tx.imageId);
+      // Commit dirty flags only for IDs explicitly accepted by the server
+      // (fallback to all pushed IDs only if a legacy server omits both keys).
+      final hasAcceptedContacts = response.containsKey('accepted_contact_ids');
+      final hasAcceptedTxs = response.containsKey('accepted_tx_ids');
+      final Map<String, int> syncedContactVersions;
+      final Map<String, int> syncedTxVersions;
+      if (!hasAcceptedContacts && !hasAcceptedTxs) {
+        syncedContactVersions = pushedContactVersions;
+        syncedTxVersions = pushedTxVersions;
+      } else {
+        final acceptedC = ((response['accepted_contact_ids'] as List?) ?? const [])
+            .whereType<String>()
+            .toSet();
+        final acceptedT = ((response['accepted_tx_ids'] as List?) ?? const [])
+            .whereType<String>()
+            .toSet();
+        syncedContactVersions = {
+          for (final entry in pushedContactVersions.entries)
+            if (acceptedC.contains(entry.key)) entry.key: entry.value,
+        };
+        syncedTxVersions = {
+          for (final entry in pushedTxVersions.entries)
+            if (acceptedT.contains(entry.key)) entry.key: entry.value,
+        };
       }
-      final allContacts = await _db.getAllContacts();
-      for (final c in allContacts) {
-        if (c.avatarImageId.isEmpty) continue;
-        final needsDownload =
-            c.avatarImagePath.isEmpty || !await File(c.avatarImagePath).exists();
-        if (needsDownload) neededIds.add(c.avatarImageId);
-      }
-      for (final imageId in neededIds) {
-        final fetched = await _client.downloadImage(
+
+      // 4. Sync media attachments separately so media failures do not drop accepted records.
+      final media = await syncMediaAttachments(
+        db: _db,
+        upload: (imageId, mime, bytes) => _client.uploadImage(
           serverUrl: serverUrl,
           imageId: imageId,
-        );
-        if (fetched != null) {
-          await _db.saveDownloadedImage(
-            imageId,
-            fetched['mime']!,
-            fetched['data_b64']!,
+          mime: mime,
+          bytes: bytes,
+          authToken: authToken,
+        ),
+        download: (imageId) async {
+          final fetched = await _client.downloadImage(
+            serverUrl: serverUrl,
+            imageId: imageId,
+            authToken: authToken,
           );
-          downloadedImages += 1;
-        }
-      }
+          if (fetched == null) return null;
+          return (mime: fetched['mime']!, dataB64: fetched['data_b64']!);
+        },
+        forceDownloadMissing: lastSyncSeq == 0,
+      );
 
-      // Ensure engine symbol check is exercised during sync.
-      BloodEngine.instance.engineVersion;
-
+      final allOk = media.failedImageUploads == 0 && media.mediaError == null;
       return SyncResult(
-        ok: true,
+        ok: allOk,
+        recordsOk: true,
         serverTimeMs: serverTimeMs,
+        serverSeq: serverSeq,
+        serverEpoch: serverEpoch,
+        maxRemoteUpdatedAtMs: maxRemoteUpdatedAtMs,
         pushedContacts: localContacts.length,
         pushedTransactions: localTxs.length,
         pulledContacts: pulledContacts,
         pulledTransactions: pulledTxs,
-        uploadedImages: uploadedImages,
-        downloadedImages: downloadedImages,
+        uploadedImages: media.uploadedImages,
+        downloadedImages: media.downloadedImages,
+        failedImageUploads: media.failedImageUploads,
+        mediaError: media.mediaError,
+        syncedContactVersions: syncedContactVersions,
+        syncedTxVersions: syncedTxVersions,
+        errorMessage: media.mediaError,
       );
     } on SocketException catch (e) {
       return SyncResult(
         ok: false,
+        recordsOk: false,
         serverTimeMs: lastSyncMs,
         pushedContacts: 0,
         pushedTransactions: 0,
@@ -285,6 +365,7 @@ class SyncService {
     } catch (e) {
       return SyncResult(
         ok: false,
+        recordsOk: false,
         serverTimeMs: lastSyncMs,
         pushedContacts: 0,
         pushedTransactions: 0,

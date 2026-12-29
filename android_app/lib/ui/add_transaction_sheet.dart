@@ -243,7 +243,7 @@ class _AddTransactionSheetState extends State<AddTransactionSheet> {
                   ),
                 ],
               ),
-              if (previewPath != null && File(previewPath).existsSync()) ...[
+              if (previewPath != null) ...[
                 const SizedBox(height: 10),
                 Stack(
                   children: [
@@ -253,7 +253,9 @@ class _AddTransactionSheetState extends State<AddTransactionSheet> {
                         File(previewPath),
                         height: 130,
                         width: double.infinity,
+                        cacheHeight: 390,
                         fit: BoxFit.cover,
+                        errorBuilder: (_, _, _) => const SizedBox.shrink(),
                       ),
                     ),
                     Positioned(

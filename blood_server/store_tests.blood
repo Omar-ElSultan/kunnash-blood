@@ -13,92 +13,416 @@ test "upload id validator blocks path traversal" {
     assert !is_safe_upload_id("")
     assert !is_safe_upload_id("../secret")
     assert !is_safe_upload_id("a/b")
+    assert !is_safe_upload_id("a\\b")
+    assert !is_safe_upload_id("id space")
     assert !is_safe_upload_id("img.png")
+    assert !is_safe_upload_id("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 }
 
-test "merge sync and contact views compute exact balances" {
-    let state = StoreState {
-        contacts: [],
-        transactions: [],
-        db_path: ":memory:",
-        uploads_dir: "tmp",
-    }
-    let c1 = Contact {
-        id: "c1",
-        ledger_type: "customer",
-        name: "أحمد",
-        phone: "+201012345678",
-        created_at_ms: 1000,
-        updated_at_ms: 1000,
-        deleted: false,
-    }
-    let t1 = LedgerTx {
-        id: "t1",
-        contact_id: "c1",
-        direction: "gave",
-        amount_piasters: 50000,
-        note: "بضاعة",
-        image_id: "img_1",
-        occurred_at_ms: 1100,
-        created_at_ms: 1100,
-        updated_at_ms: 1100,
-        deleted: false,
-    }
-    let t2 = LedgerTx {
-        id: "t2",
-        contact_id: "c1",
-        direction: "took",
-        amount_piasters: 20000,
-        note: "دفعة",
-        image_id: "",
-        occurred_at_ms: 1200,
-        created_at_ms: 1200,
-        updated_at_ms: 1200,
-        deleted: false,
-    }
+test "bearer token authorization accepts matching token and rejects missing or wrong tokens" {
+    assert is_authorized_bearer(.None, "")
+    assert is_authorized_bearer(.Some("secret-123"), "secret-123")
+    assert !is_authorized_bearer(.None, "secret-123")
+    assert !is_authorized_bearer(.Some("wrong"), "secret-123")
+    assert !is_authorized_bearer(.Some("secret-1234"), "secret-123")
+}
 
-    let applied = merge_sync(mut state, [c1], [t1, t2])
-    assert applied.0 == 1
-    assert applied.1 == 2
+test "core parity vectors match blood server rules" {
+    assert !is_valid_amount(0)
+    assert !is_valid_amount(-1)
+    assert is_valid_amount(1)
+    assert is_valid_amount(99999999999)
+    assert !is_valid_amount(100000000000)
 
-    let views = build_contact_views(state)
-    assert views.len() == 1
-    assert views[0].total_given == 50000
-    assert views[0].total_received == 20000
-    assert views[0].balance == 30000
+    assert lww_winner(100, 200, false, false) == 2
+    assert lww_winner(300, 200, false, false) == 1
+    assert lww_winner(200, 200, false, true) == 2
+    assert lww_winner(200, 200, true, false) == 1
+    assert lww_winner(200, 200, false, false) == 0
 
-    let delta = txs_since(state, 1150)
-    assert delta.len() == 1
-    assert delta[0].id == "t2"
+    assert is_safe_upload_id("img_abc-123_XYZ")
+    assert !is_safe_upload_id("")
+    assert !is_safe_upload_id("../secret")
+}
 
-    // Older update must be ignored; tombstone at equal timestamp wins.
-    let stale_t1 = LedgerTx {
-        id: "t1",
-        contact_id: "c1",
-        direction: "gave",
-        amount_piasters: 99999,
-        note: "stale",
-        image_id: "",
-        occurred_at_ms: 1000,
-        created_at_ms: 1000,
-        updated_at_ms: 1000,
-        deleted: false,
+test "merge_sync_db, views, active txs, rejections, and backdated pull via sync_seq" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw() catch {
+            e => {
+                std.sys.Stdio.eprintln("open_memory_rw failed: ${bsqlite.error_text(e)}")
+                assert false
+                return
+            }
+        }
+        defer {
+            bsqlite.Database.close(move db)
+        }
+        ensure_schema(mut db) catch {
+            bsqlite.Error.Io
+            | bsqlite.Error.Truncated
+            | bsqlite.Error.Corrupt
+            | bsqlite.Error.InvalidHeader
+            | bsqlite.Error.Unsupported
+            | bsqlite.Error.Sql { .. }
+            | bsqlite.Error.NotFound
+            | bsqlite.Error.Usage
+            | bsqlite.Error.Ambiguous
+            | bsqlite.Error.IntegerOverflow
+            | bsqlite.Error.ResourceLimit
+            | bsqlite.Error.Full
+            | bsqlite.Error.BrokenPipe
+            | bsqlite.Error.Busy
+            | bsqlite.Error.Constraint
+            | bsqlite.Error.Mismatch
+            | bsqlite.Error.Transaction => {
+                std.sys.Stdio.eprintln("ensure_schema sqlite error")
+                assert false
+                return
+            }
+            std.os.Errno { .. } => {
+                std.sys.Stdio.eprintln("ensure_schema entropy error")
+                assert false
+                return
+            }
+        }
+
+        let c1 = Contact {
+            id: "c1",
+            ledger_type: "customer",
+            name: "أحمد",
+            phone: "+201012345678",
+            created_at_ms: 1000,
+            updated_at_ms: 1000,
+            deleted: false,
+        }
+        let c_bad = Contact {
+            id: "c_bad",
+            ledger_type: "customer",
+            name: "bad avatar",
+            phone: "",
+            created_at_ms: 1000,
+            updated_at_ms: 1000,
+            deleted: false,
+            avatar_image_id: "../escape",
+        }
+        let t1 = LedgerTx {
+            id: "t1",
+            contact_id: "c1",
+            direction: "gave",
+            amount_piasters: 50000,
+            note: "بضاعة",
+            image_id: "img_1",
+            occurred_at_ms: 1100,
+            created_at_ms: 1100,
+            updated_at_ms: 1100,
+            deleted: false,
+        }
+        let t2 = LedgerTx {
+            id: "t2",
+            contact_id: "c1",
+            direction: "took",
+            amount_piasters: 20000,
+            note: "دفعة",
+            image_id: "",
+            occurred_at_ms: 1200,
+            created_at_ms: 1200,
+            updated_at_ms: 1200,
+            deleted: false,
+        }
+        let t_bad_amt = LedgerTx {
+            id: "t_bad_amt",
+            contact_id: "c1",
+            direction: "gave",
+            amount_piasters: 0,
+            note: "zero",
+            image_id: "",
+            occurred_at_ms: 1300,
+            created_at_ms: 1300,
+            updated_at_ms: 1300,
+            deleted: false,
+        }
+        let t_bad_img = LedgerTx {
+            id: "t_bad_img",
+            contact_id: "c1",
+            direction: "gave",
+            amount_piasters: 500,
+            note: "traversal",
+            image_id: "a/b",
+            occurred_at_ms: 1300,
+            created_at_ms: 1300,
+            updated_at_ms: 1300,
+            deleted: false,
+        }
+
+        let req1 = SyncRequest {
+            device_id: "dev_a",
+            since_ms: 0,
+            since_seq: 0,
+            contacts: [c1, c_bad],
+            transactions: [t1, t2, t_bad_amt, t_bad_img],
+        }
+        let resp1 = merge_sync_db(mut db, req1, 2000) catch {
+            e => {
+                std.sys.Stdio.eprintln("merge_sync_db failed: ${bsqlite.error_text(e)}")
+                assert false
+                return
+            }
+        }
+        assert resp1.applied_contacts == 1
+        assert resp1.applied_transactions == 2
+        assert resp1.accepted_contact_ids.len() == 1
+        assert resp1.rejected_contact_ids.len() == 1
+        assert resp1.rejected_contact_ids[0] == "c_bad"
+        assert resp1.accepted_tx_ids.len() == 2
+        assert resp1.rejected_tx_ids.len() == 2
+        assert resp1.server_seq == 3
+        assert resp1.store_epoch.len() == 32
+
+        let views = build_contact_views_db(mut db) catch {
+            e => {
+                std.sys.Stdio.eprintln("build_contact_views_db failed: ${bsqlite.error_text(e)}")
+                assert false
+                return
+            }
+        }
+        assert views.len() == 1
+        assert views[0].total_given == 50000
+        assert views[0].total_received == 20000
+        assert views[0].balance == 30000
+
+        // Backdated offline edit must be returned via sync_seq > prev_seq.
+        let prev_seq = resp1.server_seq
+        let t_backdated = LedgerTx {
+            id: "t_backdated",
+            contact_id: "c1",
+            direction: "gave",
+            amount_piasters: 1500,
+            note: "offline backdated",
+            image_id: "",
+            occurred_at_ms: 500,
+            created_at_ms: 500,
+            updated_at_ms: 500,
+            deleted: false,
+        }
+        let req2 = SyncRequest {
+            device_id: "dev_b",
+            since_ms: 1500,
+            since_seq: prev_seq,
+            contacts: [],
+            transactions: [t_backdated],
+        }
+        let resp2 = merge_sync_db(mut db, req2, 2500) catch {
+            e => {
+                std.sys.Stdio.eprintln("merge_sync_db 2 failed: ${bsqlite.error_text(e)}")
+                assert false
+                return
+            }
+        }
+        assert resp2.server_seq == 4
+        let delta = txs_since_seq_db(mut db, prev_seq, 1500) catch {
+            e => {
+                std.sys.Stdio.eprintln("txs_since_seq_db failed: ${bsqlite.error_text(e)}")
+                assert false
+                return
+            }
+        }
+        assert delta.len() == 1
+        assert delta[0].id == "t_backdated"
+
+        // Tombstoned parent contact hides its child transactions in list_active_txs_db.
+        let c1_del = Contact {
+            id: "c1",
+            ledger_type: "customer",
+            name: "أحمد",
+            phone: "+201012345678",
+            created_at_ms: 1000,
+            updated_at_ms: 3000,
+            deleted: true,
+        }
+        let req3 = SyncRequest {
+            device_id: "dev_a",
+            since_ms: 0,
+            since_seq: resp2.server_seq,
+            contacts: [c1_del],
+            transactions: [],
+        }
+        let _ = merge_sync_db(mut db, req3, 3000) catch {
+            e => {
+                std.sys.Stdio.eprintln("merge_sync_db 3 failed: ${bsqlite.error_text(e)}")
+                assert false
+                return
+            }
+        }
+        let active = list_active_txs_db(mut db, "") catch {
+            e => {
+                std.sys.Stdio.eprintln("list_active_txs_db failed: ${bsqlite.error_text(e)}")
+                assert false
+                return
+            }
+        }
+        assert active.len() == 0
     }
-    let del_t2 = LedgerTx {
-        id: "t2",
-        contact_id: "c1",
-        direction: "took",
-        amount_piasters: 20000,
-        note: "دفعة",
-        image_id: "",
-        occurred_at_ms: 1200,
-        created_at_ms: 1200,
-        updated_at_ms: 1200,
-        deleted: true,
+}
+
+test "sync_seq backfill and store_epoch persist across reopen" {
+    provide { std.sys.Host } {
+        let _ = std.r#test.with_temp_dir<i64>("kunnash_epoch_", { dir =>
+            let db_path = std.path.join(dir, "kunnash.db")
+
+            // Seed a legacy-like DB without sync_seq populated.
+            let db1 = open_db(db_path) catch {
+                e => {
+                    std.sys.Stdio.eprintln("open_db 1 failed: ${bsqlite.error_text(e)}")
+                    assert false
+                    return 1
+                }
+            }
+            let _ = db1.exec(
+                """
+                CREATE TABLE contacts (
+                    id TEXT PRIMARY KEY,
+                    ledger_type TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    phone TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    deleted INTEGER NOT NULL,
+                    avatar_preset TEXT NOT NULL DEFAULT '',
+                    avatar_image_id TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE transactions (
+                    id TEXT PRIMARY KEY,
+                    contact_id TEXT NOT NULL,
+                    direction TEXT NOT NULL,
+                    amount_piasters INTEGER NOT NULL,
+                    note TEXT NOT NULL,
+                    image_id TEXT NOT NULL,
+                    occurred_at_ms INTEGER NOT NULL,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    deleted INTEGER NOT NULL
+                );
+                INSERT INTO contacts VALUES ('c_legacy', 'customer', 'Old', '', 100, 200, 0, '', '');
+                INSERT INTO transactions VALUES ('t_legacy', 'c_legacy', 'gave', 900, '', '', 250, 250, 250, 0);
+                """
+            ) catch {
+                e => {
+                    std.sys.Stdio.eprintln("seed failed: ${bsqlite.error_text(e)}")
+                    bsqlite.Database.close(move db1)
+                    assert false
+                    return 1
+                }
+            }
+            ensure_schema(mut db1) catch {
+                bsqlite.Error.Io
+                | bsqlite.Error.Truncated
+                | bsqlite.Error.Corrupt
+                | bsqlite.Error.InvalidHeader
+                | bsqlite.Error.Unsupported
+                | bsqlite.Error.Sql { .. }
+                | bsqlite.Error.NotFound
+                | bsqlite.Error.Usage
+                | bsqlite.Error.Ambiguous
+                | bsqlite.Error.IntegerOverflow
+                | bsqlite.Error.ResourceLimit
+                | bsqlite.Error.Full
+                | bsqlite.Error.BrokenPipe
+                | bsqlite.Error.Busy
+                | bsqlite.Error.Constraint
+                | bsqlite.Error.Mismatch
+                | bsqlite.Error.Transaction => {
+                    std.sys.Stdio.eprintln("ensure_schema 1 sqlite error")
+                    bsqlite.Database.close(move db1)
+                    assert false
+                    return 1
+                }
+                std.os.Errno { .. } => {
+                    std.sys.Stdio.eprintln("ensure_schema 1 entropy error")
+                    bsqlite.Database.close(move db1)
+                    assert false
+                    return 1
+                }
+            }
+            let r1 = merge_sync_db(
+                mut db1,
+                SyncRequest { device_id: "d1", since_ms: 0, since_seq: 0, contacts: [], transactions: [] },
+                1000,
+            ) catch {
+                e => {
+                    std.sys.Stdio.eprintln("merge 1 failed: ${bsqlite.error_text(e)}")
+                    bsqlite.Database.close(move db1)
+                    assert false
+                    return 1
+                }
+            }
+            let epoch1 = r1.store_epoch.clone()
+            assert epoch1.len() == 32
+            assert r1.server_seq == 2
+            assert r1.contacts.len() == 1
+            assert r1.contacts[0].sync_seq == 1
+            assert r1.transactions.len() == 1
+            assert r1.transactions[0].sync_seq == 2
+            bsqlite.Database.close(move db1)
+
+            // Reopen and verify store_epoch and sync_seq persist unchanged.
+            let db2 = open_db(db_path) catch {
+                e => {
+                    std.sys.Stdio.eprintln("open_db 2 failed: ${bsqlite.error_text(e)}")
+                    assert false
+                    return 1
+                }
+            }
+            defer {
+                bsqlite.Database.close(move db2)
+            }
+            ensure_schema(mut db2) catch {
+                bsqlite.Error.Io
+                | bsqlite.Error.Truncated
+                | bsqlite.Error.Corrupt
+                | bsqlite.Error.InvalidHeader
+                | bsqlite.Error.Unsupported
+                | bsqlite.Error.Sql { .. }
+                | bsqlite.Error.NotFound
+                | bsqlite.Error.Usage
+                | bsqlite.Error.Ambiguous
+                | bsqlite.Error.IntegerOverflow
+                | bsqlite.Error.ResourceLimit
+                | bsqlite.Error.Full
+                | bsqlite.Error.BrokenPipe
+                | bsqlite.Error.Busy
+                | bsqlite.Error.Constraint
+                | bsqlite.Error.Mismatch
+                | bsqlite.Error.Transaction => {
+                    std.sys.Stdio.eprintln("ensure_schema 2 sqlite error")
+                    assert false
+                    return 1
+                }
+                std.os.Errno { .. } => {
+                    std.sys.Stdio.eprintln("ensure_schema 2 entropy error")
+                    assert false
+                    return 1
+                }
+            }
+            let r2 = merge_sync_db(
+                mut db2,
+                SyncRequest { device_id: "d1", since_ms: 0, since_seq: 0, contacts: [], transactions: [] },
+                2000,
+            ) catch {
+                e => {
+                    std.sys.Stdio.eprintln("merge 2 failed: ${bsqlite.error_text(e)}")
+                    assert false
+                    return 1
+                }
+            }
+            assert r2.store_epoch == epoch1
+            assert r2.server_seq == 2
+            0
+        }) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("temp dir io error")
+                assert false
+                0i64
+            }
+        }
     }
-    let applied2 = merge_sync(mut state, [], [stale_t1, del_t2])
-    assert applied2.1 == 1
-    let active = list_active_txs(state, "c1")
-    assert active.len() == 1
-    assert active[0].amount_piasters == 50000
 }

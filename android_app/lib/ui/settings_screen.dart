@@ -17,6 +17,7 @@ class SettingsScreen extends StatefulWidget {
 
 class _SettingsScreenState extends State<SettingsScreen> {
   late TextEditingController _urlCtrl;
+  late TextEditingController _tokenCtrl;
   late TextEditingController _businessCtrl;
   late String _currency;
   late bool _autoSync;
@@ -34,6 +35,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   void initState() {
     super.initState();
     _urlCtrl = TextEditingController(text: widget.controller.serverUrl);
+    _tokenCtrl = TextEditingController(text: widget.controller.serverAuthToken);
     _businessCtrl = TextEditingController(text: widget.controller.businessName);
     _currency = widget.controller.currency;
     _autoSync = widget.controller.autoSync;
@@ -43,6 +45,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   void dispose() {
     _urlCtrl.dispose();
+    _tokenCtrl.dispose();
     _businessCtrl.dispose();
     super.dispose();
   }
@@ -54,6 +57,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       currency: _currency,
       autoSync: _autoSync,
       syncMode: _syncMode,
+      serverAuthToken: _tokenCtrl.text,
     );
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
@@ -331,8 +335,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           textDirection: TextDirection.ltr,
                           decoration: const InputDecoration(
                             labelText: 'رابط سيرفر Blood',
-                            hintText: 'http://192.168.1.10:8080',
+                            hintText: 'https://kunnash.example.com',
                             prefixIcon: Icon(Icons.cloud_outlined),
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        TextField(
+                          key: const Key('server_auth_token_field'),
+                          controller: _tokenCtrl,
+                          obscureText: true,
+                          textDirection: TextDirection.ltr,
+                          decoration: const InputDecoration(
+                            labelText: 'رمز المصادقة (Bearer Token)',
+                            prefixIcon: Icon(Icons.vpn_key_outlined),
                           ),
                         ),
                         const SizedBox(height: 8),

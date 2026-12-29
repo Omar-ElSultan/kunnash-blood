@@ -44,12 +44,6 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
 
   Future<void> _showAddContactDialog() async {
     final active = widget.controller.activeLedger;
-    final nameCtrl = TextEditingController();
-    final phoneCtrl = TextEditingController();
-    String selectedPreset = '';
-    String selectedImagePath = '';
-    String? err;
-
     final created = await showModalBottomSheet<Contact>(
       context: context,
       isScrollControlled: true,
@@ -57,101 +51,9 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setSheetState) => SafeArea(
-          child: Padding(
-            padding: EdgeInsets.only(
-              left: 16,
-              right: 16,
-              top: 18,
-              bottom: MediaQuery.of(ctx).viewInsets.bottom + 18,
-            ),
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Text(
-                    'إضافة ${active.singularAr} جديد',
-                    style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
-                  ),
-                  const SizedBox(height: 14),
-                  ContactAvatarPicker(
-                    name: nameCtrl.text,
-                    selectedPreset: selectedPreset,
-                    selectedImagePath: selectedImagePath,
-                    onPresetSelected: (presetId) {
-                      setSheetState(() {
-                        selectedPreset = presetId;
-                        selectedImagePath = '';
-                      });
-                    },
-                    onImagePicked: (path) {
-                      setSheetState(() {
-                        selectedImagePath = path;
-                        selectedPreset = '';
-                      });
-                    },
-                    onClear: () {
-                      setSheetState(() {
-                        selectedPreset = '';
-                        selectedImagePath = '';
-                      });
-                    },
-                  ),
-                  const SizedBox(height: 14),
-                  TextField(
-                    key: const Key('contact_name_field'),
-                    controller: nameCtrl,
-                    autofocus: true,
-                    onChanged: (_) => setSheetState(() {}),
-                    decoration: InputDecoration(
-                      labelText: 'اسم ال${active.singularAr}',
-                      prefixIcon: const Icon(Icons.person_outline_rounded),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    key: const Key('contact_phone_field'),
-                    controller: phoneCtrl,
-                    keyboardType: TextInputType.phone,
-                    textDirection: TextDirection.ltr,
-                    decoration: const InputDecoration(
-                      labelText: 'رقم الهاتف / واتساب',
-                      hintText: '+2010xxxxxxxx',
-                      prefixIcon: Icon(Icons.phone_outlined),
-                    ),
-                  ),
-                  if (err != null) ...[
-                    const SizedBox(height: 8),
-                    Text(err!, style: const TextStyle(color: KunnashColors.red)),
-                  ],
-                  const SizedBox(height: 16),
-                  ElevatedButton.icon(
-                    key: const Key('save_contact_btn'),
-                    onPressed: () async {
-                      if (nameCtrl.text.trim().isEmpty) {
-                        setSheetState(() => err = 'يرجى كتابة الاسم');
-                        return;
-                      }
-                      final c = await widget.controller.addContact(
-                        ledgerType: active,
-                        name: nameCtrl.text,
-                        phone: phoneCtrl.text,
-                        avatarPreset: selectedPreset,
-                        sourceAvatarPath:
-                            selectedImagePath.isNotEmpty ? selectedImagePath : null,
-                      );
-                      if (ctx.mounted) Navigator.of(ctx).pop(c);
-                    },
-                    icon: const Icon(Icons.person_add_alt_1_rounded),
-                    label: Text('حفظ ال${active.singularAr}'),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
+      builder: (_) => _AddContactSheet(
+        controller: widget.controller,
+        active: active,
       ),
     );
 
@@ -170,6 +72,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
   Future<void> _showCloudSyncSheet() async {
     final ctrl = widget.controller;
     String? sheetFeedback;
+    bool sheetFeedbackOk = false;
     bool sheetBusy = false;
 
     await showModalBottomSheet<void>(
@@ -312,6 +215,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
                                   final acc = await ctrl.signInWithGoogle();
                                   if (acc != null && ctx.mounted) {
                                     setSheetState(() {
+                                      sheetFeedbackOk = true;
                                       sheetFeedback =
                                           'تم الربط بنجاح بحساب ${acc.email}';
                                     });
@@ -319,6 +223,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
                                 } catch (e) {
                                   if (ctx.mounted) {
                                     setSheetState(() {
+                                      sheetFeedbackOk = false;
                                       sheetFeedback = e
                                           .toString()
                                           .replaceFirst('Bad state: ', '');
@@ -402,6 +307,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
                                       final res = await ctrl.syncNow();
                                       if (!ctx.mounted || res == null) return;
                                       setSheetState(() {
+                                        sheetFeedbackOk = res.ok;
                                         sheetFeedback = res.ok
                                             ? 'تمت المزامنة مع Google Drive بنجاح'
                                             : res.errorMessage;
@@ -417,10 +323,14 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
                               onPressed: ctrl.syncStatus == SyncStatus.syncing
                                   ? null
                                   : () async {
-                                      setSheetState(() => sheetFeedback = null);
+                                      setSheetState(() {
+                                        sheetFeedback = null;
+                                        sheetFeedbackOk = false;
+                                      });
                                       final res = await ctrl.restoreFromCloud();
                                       if (!ctx.mounted || res == null) return;
                                       setSheetState(() {
+                                        sheetFeedbackOk = res.ok;
                                         sheetFeedback = res.ok
                                             ? 'تمت الاستعادة (${res.pulledContacts} حساب / ${res.pulledTransactions} معاملة)'
                                             : res.errorMessage;
@@ -483,6 +393,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
                                 final res = await ctrl.syncNow();
                                 if (!ctx.mounted || res == null) return;
                                 setSheetState(() {
+                                  sheetFeedbackOk = res.ok;
                                   sheetFeedback = res.ok
                                       ? 'تمت المزامنة بنجاح'
                                       : res.errorMessage;
@@ -494,25 +405,29 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
                     ],
                     if (errorText != null && errorText.trim().isNotEmpty) ...[
                       const SizedBox(height: 10),
-                      Container(
-                        padding: const EdgeInsets.all(10),
-                        decoration: BoxDecoration(
-                          color: errorText.contains('بنجاح') || errorText.contains('تمت')
-                              ? KunnashColors.greenSoft
-                              : KunnashColors.redSoft,
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        child: Text(
-                          errorText,
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w700,
-                            color:
-                                errorText.contains('بنجاح') || errorText.contains('تمت')
+                      Builder(
+                        builder: (_) {
+                          final isOk = sheetFeedback != null && sheetFeedbackOk;
+                          return Container(
+                            padding: const EdgeInsets.all(10),
+                            decoration: BoxDecoration(
+                              color: isOk
+                                  ? KunnashColors.greenSoft
+                                  : KunnashColors.redSoft,
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Text(
+                              errorText,
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w700,
+                                color: isOk
                                     ? KunnashColors.green
                                     : KunnashColors.red,
-                          ),
-                        ),
+                              ),
+                            ),
+                          );
+                        },
                       ),
                     ],
                     const Divider(height: 24),
@@ -1043,6 +958,133 @@ class _SyncChip extends StatelessWidget {
       tooltip: status.labelAr,
       onPressed: onTap,
       icon: Icon(icon, color: color),
+    );
+  }
+}
+
+class _AddContactSheet extends StatefulWidget {
+  const _AddContactSheet({
+    required this.controller,
+    required this.active,
+  });
+
+  final LedgerController controller;
+  final LedgerType active;
+
+  @override
+  State<_AddContactSheet> createState() => _AddContactSheetState();
+}
+
+class _AddContactSheetState extends State<_AddContactSheet> {
+  final TextEditingController _nameCtrl = TextEditingController();
+  final TextEditingController _phoneCtrl = TextEditingController();
+  String _selectedPreset = '';
+  String _selectedImagePath = '';
+  String? _err;
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    _phoneCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final active = widget.active;
+    return SafeArea(
+      child: Padding(
+        padding: EdgeInsets.only(
+          left: 16,
+          right: 16,
+          top: 18,
+          bottom: MediaQuery.of(context).viewInsets.bottom + 18,
+        ),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                'إضافة ${active.singularAr} جديد',
+                style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+              ),
+              const SizedBox(height: 14),
+              ContactAvatarPicker(
+                name: _nameCtrl.text,
+                selectedPreset: _selectedPreset,
+                selectedImagePath: _selectedImagePath,
+                onPresetSelected: (presetId) {
+                  setState(() {
+                    _selectedPreset = presetId;
+                    _selectedImagePath = '';
+                  });
+                },
+                onImagePicked: (path) {
+                  setState(() {
+                    _selectedImagePath = path;
+                    _selectedPreset = '';
+                  });
+                },
+                onClear: () {
+                  setState(() {
+                    _selectedPreset = '';
+                    _selectedImagePath = '';
+                  });
+                },
+              ),
+              const SizedBox(height: 14),
+              TextField(
+                key: const Key('contact_name_field'),
+                controller: _nameCtrl,
+                autofocus: true,
+                onChanged: (_) => setState(() {}),
+                decoration: InputDecoration(
+                  labelText: 'اسم ال${active.singularAr}',
+                  prefixIcon: const Icon(Icons.person_outline_rounded),
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                key: const Key('contact_phone_field'),
+                controller: _phoneCtrl,
+                keyboardType: TextInputType.phone,
+                textDirection: TextDirection.ltr,
+                decoration: const InputDecoration(
+                  labelText: 'رقم الهاتف / واتساب',
+                  hintText: '+2010xxxxxxxx',
+                  prefixIcon: Icon(Icons.phone_outlined),
+                ),
+              ),
+              if (_err != null) ...[
+                const SizedBox(height: 8),
+                Text(_err!, style: const TextStyle(color: KunnashColors.red)),
+              ],
+              const SizedBox(height: 16),
+              ElevatedButton.icon(
+                key: const Key('save_contact_btn'),
+                onPressed: () async {
+                  if (_nameCtrl.text.trim().isEmpty) {
+                    setState(() => _err = 'يرجى كتابة الاسم');
+                    return;
+                  }
+                  final c = await widget.controller.addContact(
+                    ledgerType: active,
+                    name: _nameCtrl.text,
+                    phone: _phoneCtrl.text,
+                    avatarPreset: _selectedPreset,
+                    sourceAvatarPath:
+                        _selectedImagePath.isNotEmpty ? _selectedImagePath : null,
+                  );
+                  if (context.mounted) Navigator.of(context).pop(c);
+                },
+                icon: const Icon(Icons.person_add_alt_1_rounded),
+                label: Text('حفظ ال${active.singularAr}'),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

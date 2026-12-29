@@ -2,6 +2,7 @@ package com.kunnash.kunnash_blood
 
 import android.app.Activity
 import android.content.ClipData
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -11,8 +12,14 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.util.concurrent.Executors
 
 class MainActivity : FlutterActivity() {
+    companion object {
+        private const val MAX_IMPORT_BYTES: Long = 20L * 1024L * 1024L
+        private val ioExecutor = Executors.newSingleThreadExecutor()
+    }
+
     private val channelName = "com.kunnash.blood/whatsapp"
     private val backupChannelName = "com.kunnash.blood/backup"
     private val reqCreateBackup = 9401
@@ -147,23 +154,38 @@ class MainActivity : FlutterActivity() {
                 res.success(null)
                 return
             }
-            try {
-                val srcFile = File(srcPath)
-                if (!srcFile.exists()) {
-                    res.error("FILE_NOT_FOUND", "Backup source file disappeared", null)
-                    return
-                }
-                val out = contentResolver.openOutputStream(uri)
-                    ?: throw IllegalStateException("Unable to open destination stream")
-                out.use { output ->
-                    srcFile.inputStream().use { input ->
-                        input.copyTo(output)
+            val appCtx = applicationContext
+            ioExecutor.execute {
+                try {
+                    val srcFile = File(srcPath)
+                    if (!srcFile.exists()) {
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                res.error("FILE_NOT_FOUND", "Backup source file disappeared", null)
+                            }
+                        }
+                        return@execute
+                    }
+                    val out = appCtx.contentResolver.openOutputStream(uri)
+                        ?: throw IllegalStateException("Unable to open destination stream")
+                    out.use { output ->
+                        srcFile.inputStream().use { input ->
+                            input.copyTo(output)
+                        }
+                    }
+                    val displayName = queryDisplayName(appCtx, uri) ?: (uri.lastPathSegment ?: uri.toString())
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            res.success(displayName)
+                        }
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            res.error("SAVE_FAILED", e.message ?: "Failed to save backup file", null)
+                        }
                     }
                 }
-                val displayName = queryDisplayName(uri) ?: (uri.lastPathSegment ?: uri.toString())
-                res.success(displayName)
-            } catch (e: Exception) {
-                res.error("SAVE_FAILED", e.message ?: "Failed to save backup file", null)
             }
             return
         }
@@ -178,18 +200,54 @@ class MainActivity : FlutterActivity() {
                 res.success(null)
                 return
             }
-            try {
-                val destFile = File(cacheDir, "kunnash_import_${System.currentTimeMillis()}.json")
-                val input = contentResolver.openInputStream(uri)
-                    ?: throw IllegalStateException("Unable to open selected file")
-                input.use { stream ->
-                    destFile.outputStream().use { output ->
-                        stream.copyTo(output)
+            val appCtx = applicationContext
+            ioExecutor.execute {
+                var destFile: File? = null
+                try {
+                    val backupsDir = File(appCtx.cacheDir, "shared_backups").apply { mkdirs() }
+                    destFile = File(backupsDir, "kunnash_import_${System.currentTimeMillis()}.json")
+                    val input = appCtx.contentResolver.openInputStream(uri)
+                        ?: throw IllegalStateException("Unable to open selected file")
+                    var totalBytes = 0L
+                    var tooLarge = false
+                    input.use { stream ->
+                        destFile.outputStream().use { output ->
+                            val buf = ByteArray(8 * 1024)
+                            while (true) {
+                                val read = stream.read(buf)
+                                if (read < 0) break
+                                totalBytes += read
+                                if (totalBytes > MAX_IMPORT_BYTES) {
+                                    tooLarge = true
+                                    break
+                                }
+                                output.write(buf, 0, read)
+                            }
+                        }
+                    }
+                    if (tooLarge) {
+                        destFile.delete()
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                res.error("FILE_TOO_LARGE", "Backup file exceeds 20 MiB limit", null)
+                            }
+                        }
+                        return@execute
+                    }
+                    val path = destFile.absolutePath
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            res.success(path)
+                        }
+                    }
+                } catch (e: Exception) {
+                    destFile?.delete()
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            res.error("PICK_FAILED", e.message ?: "Failed to read selected file", null)
+                        }
                     }
                 }
-                res.success(destFile.absolutePath)
-            } catch (e: Exception) {
-                res.error("PICK_FAILED", e.message ?: "Failed to read selected file", null)
             }
             return
         }
@@ -198,7 +256,11 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun shareBackupFile(filePath: String, subject: String, text: String) {
+        val allowedRoot = File(cacheDir, "shared_backups").canonicalPath + File.separator
         val file = File(filePath)
+        if (!file.canonicalPath.startsWith(allowedRoot)) {
+            throw SecurityException("Backup file must reside inside shared_backups")
+        }
         if (!file.exists()) {
             throw IllegalArgumentException("Backup file does not exist")
         }
@@ -222,9 +284,9 @@ class MainActivity : FlutterActivity() {
         startActivity(chooser)
     }
 
-    private fun queryDisplayName(uri: Uri): String? {
+    private fun queryDisplayName(context: Context, uri: Uri): String? {
         return try {
-            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
                 if (cursor.moveToFirst()) {
                     val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                     if (idx >= 0) cursor.getString(idx) else null
@@ -238,7 +300,11 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun shareImage(imagePath: String, phone: String, message: String): String {
+        val allowedRoot = File(cacheDir, "shared_receipts").canonicalPath + File.separator
         val file = File(imagePath)
+        if (!file.canonicalPath.startsWith(allowedRoot)) {
+            throw SecurityException("Receipt image must reside inside shared_receipts")
+        }
         if (!file.exists()) {
             throw IllegalArgumentException("Receipt image file does not exist")
         }

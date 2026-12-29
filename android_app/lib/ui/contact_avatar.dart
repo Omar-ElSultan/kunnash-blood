@@ -84,23 +84,7 @@ class ContactAvatar extends StatelessWidget {
   final String avatarImagePath;
   final double radius;
 
-  @override
-  Widget build(BuildContext context) {
-    final effectiveName = (contact?.name ?? name ?? '').trim();
-    final effectivePreset = contact?.avatarPreset ?? avatarPreset;
-    final effectivePath = contact?.avatarImagePath ?? avatarImagePath;
-
-    if (effectivePath.isNotEmpty) {
-      final file = File(effectivePath);
-      if (file.existsSync()) {
-        return CircleAvatar(
-          radius: radius,
-          backgroundColor: KunnashColors.primarySoft,
-          backgroundImage: FileImage(file),
-        );
-      }
-    }
-
+  Widget _buildFallback(String effectiveName, String effectivePreset) {
     final preset = ContactAvatarPreset.byId(effectivePreset);
     if (preset != null) {
       return Container(
@@ -135,6 +119,28 @@ class ContactAvatar extends StatelessWidget {
         ),
       ),
     );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final effectiveName = (contact?.name ?? name ?? '').trim();
+    final effectivePreset = contact?.avatarPreset ?? avatarPreset;
+    final effectivePath = contact?.avatarImagePath ?? avatarImagePath;
+
+    if (effectivePath.isNotEmpty) {
+      return ClipOval(
+        child: Image.file(
+          File(effectivePath),
+          width: radius * 2,
+          height: radius * 2,
+          cacheWidth: (radius * 4).round(),
+          fit: BoxFit.cover,
+          errorBuilder: (_, _, _) => _buildFallback(effectiveName, effectivePreset),
+        ),
+      );
+    }
+
+    return _buildFallback(effectiveName, effectivePreset);
   }
 }
 

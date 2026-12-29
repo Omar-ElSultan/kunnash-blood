@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -9,28 +10,34 @@ import '../data/google_drive_sync.dart';
 import '../data/local_backup_service.dart';
 import '../data/local_db.dart';
 import '../data/sync_service.dart';
+import '../domain/ports.dart';
 import '../models/ledger_models.dart';
 
 class LedgerController extends ChangeNotifier {
   LedgerController({
-    LocalDatabase? db,
-    SyncService? syncService,
-    GoogleDriveSyncService? googleDriveSync,
-    LocalBackupService? localBackupService,
+    LedgerRepository? repo,
+    BloodServerSyncPort? bloodServerSync,
+    GoogleDriveSyncPort? googleDriveSync,
+    BackupGateway? backupGateway,
     Duration autoSyncDelay = defaultAutoSyncDelay,
-  })  : _db = db ?? LocalDatabase.instance,
-        _syncService = syncService ?? SyncService(),
-        _googleDriveSync = googleDriveSync ?? GoogleDriveSyncService(),
-        _localBackup = localBackupService ?? LocalBackupService(),
-        _autoSyncDelay = autoSyncDelay;
+    Duration maxAutoSyncWait = const Duration(minutes: 10),
+  })  : _repo = repo ?? LocalDatabaseRepository(LocalDatabase.instance),
+        _bloodServerSync = bloodServerSync ?? DefaultBloodServerSyncPort(SyncService()),
+        _googleDriveSync =
+            googleDriveSync ?? DefaultGoogleDriveSyncPort(GoogleDriveSyncService()),
+        _backupGateway = backupGateway ?? DefaultBackupGateway(LocalBackupService()),
+        _autoSyncDelay = autoSyncDelay,
+        _maxAutoSyncWait = maxAutoSyncWait;
 
   static const Duration defaultAutoSyncDelay = Duration(minutes: 3);
+  static const int _maxHlcForwardSkewMs = 86400000;
 
-  final LocalDatabase _db;
-  final SyncService _syncService;
-  final GoogleDriveSyncService _googleDriveSync;
-  final LocalBackupService _localBackup;
+  final LedgerRepository _repo;
+  final BloodServerSyncPort _bloodServerSync;
+  final GoogleDriveSyncPort _googleDriveSync;
+  final BackupGateway _backupGateway;
   final Duration _autoSyncDelay;
+  final Duration _maxAutoSyncWait;
   final Uuid _uuid = const Uuid();
 
   static const String _prefServerUrl = 'kunnash_server_url';
@@ -38,6 +45,10 @@ class LedgerController extends ChangeNotifier {
   static const String _prefCurrency = 'kunnash_currency';
   static const String _prefDeviceId = 'kunnash_device_id';
   static const String _prefLastSyncMs = 'kunnash_last_sync_ms';
+  static const String _prefLastSyncSeq = 'kunnash_last_sync_seq';
+  static const String _prefServerEpoch = 'kunnash_server_epoch';
+  static const String _prefServerAuthToken = 'kunnash_server_auth_token';
+  static const String _prefHlcWatermarkMs = 'kunnash_hlc_watermark_ms';
   static const String _prefAutoSync = 'kunnash_auto_sync';
   static const String _prefSyncMode = 'kunnash_sync_mode';
   static const String _prefLastLocalBackupMs = 'kunnash_last_local_backup_ms';
@@ -60,6 +71,9 @@ class LedgerController extends ChangeNotifier {
   String _serverUrl = 'http://10.0.2.2:8080';
   String get serverUrl => _serverUrl;
 
+  String _serverAuthToken = '';
+  String get serverAuthToken => _serverAuthToken;
+
   String _businessName = 'عمر كناش';
   String get businessName => _businessName;
 
@@ -71,6 +85,14 @@ class LedgerController extends ChangeNotifier {
 
   int _lastSyncMs = 0;
   int get lastSyncMs => _lastSyncMs;
+
+  int _lastSyncSeq = 0;
+  int get lastSyncSeq => _lastSyncSeq;
+
+  String _serverEpoch = '';
+  String get serverEpoch => _serverEpoch;
+
+  int _hlcWatermarkMs = 0;
 
   int _lastLocalBackupMs = 0;
   int get lastLocalBackupMs => _lastLocalBackupMs;
@@ -99,6 +121,7 @@ class LedgerController extends ChangeNotifier {
   int? _nextAutoSyncAtMs;
   int? get nextAutoSyncAtMs => _nextAutoSyncAtMs;
   bool get hasScheduledAutoSync => _autoSyncTimer?.isActive ?? false;
+  int? _firstDirtyAtMs;
 
   @protected
   bool get canAutoSyncTarget => _syncMode == SyncProviderMode.googleDrive
@@ -107,9 +130,28 @@ class LedgerController extends ChangeNotifier {
 
   bool _syncInProgress = false;
 
+  int _nextHlcMs() {
+    final wallMs = DateTime.now().millisecondsSinceEpoch;
+    final candidate = math.max(wallMs, _hlcWatermarkMs + 1);
+    final bounded = math.min(candidate, wallMs + _maxHlcForwardSkewMs);
+    _hlcWatermarkMs = bounded;
+    unawaited(_persistHlcWatermark(bounded));
+    return bounded;
+  }
+
+  Future<void> _persistHlcWatermark(int value) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setInt(_prefHlcWatermarkMs, value);
+    } catch (_) {
+      // Non-fatal persistence miss; watermark remains in memory.
+    }
+  }
+
   Future<void> init() async {
     final prefs = await SharedPreferences.getInstance();
     _serverUrl = prefs.getString(_prefServerUrl) ?? 'http://10.0.2.2:8080';
+    _serverAuthToken = prefs.getString(_prefServerAuthToken) ?? '';
     final savedBusinessName = prefs.getString(_prefBusinessName);
     _businessName = (savedBusinessName == null ||
             savedBusinessName.trim().isEmpty ||
@@ -118,6 +160,9 @@ class LedgerController extends ChangeNotifier {
         : savedBusinessName;
     _currency = prefs.getString(_prefCurrency) ?? 'ج.م';
     _lastSyncMs = prefs.getInt(_prefLastSyncMs) ?? 0;
+    _lastSyncSeq = prefs.getInt(_prefLastSyncSeq) ?? 0;
+    _serverEpoch = prefs.getString(_prefServerEpoch) ?? '';
+    _hlcWatermarkMs = prefs.getInt(_prefHlcWatermarkMs) ?? 0;
     _lastLocalBackupMs = prefs.getInt(_prefLastLocalBackupMs) ?? 0;
     _autoSync = prefs.getBool(_prefAutoSync) ?? true;
     _syncMode = SyncProviderMode.fromWire(prefs.getString(_prefSyncMode));
@@ -127,6 +172,12 @@ class LedgerController extends ChangeNotifier {
       await prefs.setString(_prefDeviceId, dev);
     }
     _deviceId = dev;
+
+    try {
+      await _backupGateway.cleanupStaleTempFiles();
+    } catch (_) {
+      // Ignore temp cleanup I/O failures on startup.
+    }
 
     await reload();
     _initialized = true;
@@ -144,9 +195,10 @@ class LedgerController extends ChangeNotifier {
   }
 
   Future<void> reload() async {
-    _customerSummaries = await _db.buildSummaries(LedgerType.customer);
-    _supplierSummaries = await _db.buildSummaries(LedgerType.supplier);
-    _unsyncedCount = await _db.getUnsyncedCount();
+    final grouped = await _repo.buildAllSummaries();
+    _customerSummaries = grouped[LedgerType.customer] ?? const [];
+    _supplierSummaries = grouped[LedgerType.supplier] ?? const [];
+    _unsyncedCount = await _repo.getUnsyncedCount();
     if (!_syncInProgress) {
       if (_unsyncedCount > 0 &&
           _syncStatus != SyncStatus.offline &&
@@ -232,7 +284,7 @@ class LedgerController extends ChangeNotifier {
   }
 
   Future<List<LedgerTransaction>> getTransactionsForContact(String contactId) {
-    return _db.getTransactionsForContact(contactId);
+    return _repo.getTransactionsForContact(contactId);
   }
 
   Future<Contact> addContact({
@@ -242,13 +294,13 @@ class LedgerController extends ChangeNotifier {
     String avatarPreset = '',
     String? sourceAvatarPath,
   }) async {
-    final now = DateTime.now().millisecondsSinceEpoch;
+    final now = _nextHlcMs();
     String avatarImageId = '';
     String savedAvatarPath = '';
     String effectivePreset = avatarPreset;
     if (sourceAvatarPath != null && sourceAvatarPath.trim().isNotEmpty) {
       avatarImageId = 'av_${_uuid.v4().replaceAll('-', '')}';
-      savedAvatarPath = await _db.saveLocalImageCopy(avatarImageId, sourceAvatarPath);
+      savedAvatarPath = await _repo.saveLocalImageCopy(avatarImageId, sourceAvatarPath);
       effectivePreset = '';
     }
     final contact = Contact(
@@ -263,7 +315,7 @@ class LedgerController extends ChangeNotifier {
       avatarImagePath: savedAvatarPath,
       synced: false,
     );
-    await _db.upsertContact(contact);
+    await _repo.upsertContact(contact);
     await reload();
     scheduleAutoSync();
     return contact;
@@ -277,22 +329,32 @@ class LedgerController extends ChangeNotifier {
     String? sourceAvatarPath,
     bool removeAvatar = false,
   }) async {
-    final now = DateTime.now().millisecondsSinceEpoch;
+    final now = _nextHlcMs();
     String nextPreset = existing.avatarPreset;
     String nextAvatarId = existing.avatarImageId;
     String nextAvatarPath = existing.avatarImagePath;
+    String? oldPathToClean;
 
     if (removeAvatar) {
+      if (existing.avatarImagePath.isNotEmpty) {
+        oldPathToClean = existing.avatarImagePath;
+      }
       nextPreset = '';
       nextAvatarId = '';
       nextAvatarPath = '';
     } else if (sourceAvatarPath != null && sourceAvatarPath.trim().isNotEmpty) {
+      if (existing.avatarImagePath.isNotEmpty) {
+        oldPathToClean = existing.avatarImagePath;
+      }
       nextAvatarId = 'av_${_uuid.v4().replaceAll('-', '')}';
-      nextAvatarPath = await _db.saveLocalImageCopy(nextAvatarId, sourceAvatarPath);
+      nextAvatarPath = await _repo.saveLocalImageCopy(nextAvatarId, sourceAvatarPath);
       nextPreset = '';
     } else if (avatarPreset != null) {
       nextPreset = avatarPreset;
       if (avatarPreset.isNotEmpty) {
+        if (existing.avatarImagePath.isNotEmpty) {
+          oldPathToClean = existing.avatarImagePath;
+        }
         nextAvatarId = '';
         nextAvatarPath = '';
       }
@@ -307,22 +369,18 @@ class LedgerController extends ChangeNotifier {
       avatarImagePath: nextAvatarPath,
       synced: false,
     );
-    await _db.upsertContact(updated);
+    await _repo.upsertContact(updated);
+    if (oldPathToClean != null) {
+      await _repo.cleanupUnreferencedImages([oldPathToClean]);
+    }
     await reload();
     scheduleAutoSync();
   }
 
   Future<void> deleteContact(Contact existing) async {
-    final now = DateTime.now().millisecondsSinceEpoch;
-    await _db.upsertContact(
-      existing.copyWith(deleted: true, updatedAtMs: now, synced: false),
-    );
-    final txs = await _db.getTransactionsForContact(existing.id);
-    for (final tx in txs) {
-      await _db.upsertTransaction(
-        tx.copyWith(deleted: true, updatedAtMs: now, synced: false),
-      );
-    }
+    final now = _nextHlcMs();
+    final removed = await _repo.deleteContactCascade(existing, now);
+    await _repo.cleanupUnreferencedImages(removed);
     await reload();
     scheduleAutoSync();
   }
@@ -338,12 +396,12 @@ class LedgerController extends ChangeNotifier {
     if (!BloodEngine.instance.validateAmount(amountPiasters)) {
       throw ArgumentError('المبلغ غير صحيح');
     }
-    final now = DateTime.now().millisecondsSinceEpoch;
+    final now = _nextHlcMs();
     String imageId = '';
     String savedPath = '';
     if (sourceImagePath != null && sourceImagePath.trim().isNotEmpty) {
       imageId = 'img_${_uuid.v4().replaceAll('-', '')}';
-      savedPath = await _db.saveLocalImageCopy(imageId, sourceImagePath);
+      savedPath = await _repo.saveLocalImageCopy(imageId, sourceImagePath);
     }
 
     final tx = LedgerTransaction(
@@ -359,7 +417,7 @@ class LedgerController extends ChangeNotifier {
       updatedAtMs: now,
       synced: false,
     );
-    await _db.upsertTransaction(tx);
+    await _repo.upsertTransaction(tx);
     await reload();
     scheduleAutoSync();
     return tx;
@@ -377,19 +435,22 @@ class LedgerController extends ChangeNotifier {
     if (!BloodEngine.instance.validateAmount(amountPiasters)) {
       throw ArgumentError('المبلغ غير صحيح');
     }
-    final now = DateTime.now().millisecondsSinceEpoch;
+    final now = _nextHlcMs();
     String imageId = existing.imageId;
     String imagePath = existing.imagePath;
+    String? oldPathToClean;
 
     if (removeImage) {
+      if (existing.imagePath.isNotEmpty) oldPathToClean = existing.imagePath;
       imageId = '';
       imagePath = '';
     } else if (newSourceImagePath != null && newSourceImagePath.trim().isNotEmpty) {
+      if (existing.imagePath.isNotEmpty) oldPathToClean = existing.imagePath;
       imageId = 'img_${_uuid.v4().replaceAll('-', '')}';
-      imagePath = await _db.saveLocalImageCopy(imageId, newSourceImagePath);
+      imagePath = await _repo.saveLocalImageCopy(imageId, newSourceImagePath);
     }
 
-    await _db.upsertTransaction(
+    await _repo.upsertTransaction(
       existing.copyWith(
         direction: direction,
         amountPiasters: amountPiasters,
@@ -401,15 +462,17 @@ class LedgerController extends ChangeNotifier {
         synced: false,
       ),
     );
+    if (oldPathToClean != null) {
+      await _repo.cleanupUnreferencedImages([oldPathToClean]);
+    }
     await reload();
     scheduleAutoSync();
   }
 
   Future<void> deleteTransaction(LedgerTransaction existing) async {
-    final now = DateTime.now().millisecondsSinceEpoch;
-    await _db.upsertTransaction(
-      existing.copyWith(deleted: true, updatedAtMs: now, synced: false),
-    );
+    final now = _nextHlcMs();
+    final removed = await _repo.tombstoneTransaction(existing, now);
+    await _repo.cleanupUnreferencedImages(removed);
     await reload();
     scheduleAutoSync();
   }
@@ -464,7 +527,10 @@ class LedgerController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<SyncResult?> restoreFromCloud() {
+  Future<SyncResult?> restoreFromCloud() async {
+    _lastSyncSeq = 0;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(_prefLastSyncSeq, 0);
     return syncNow(forceDownloadAll: true);
   }
 
@@ -474,6 +540,7 @@ class LedgerController extends ChangeNotifier {
     required String currency,
     required bool autoSync,
     SyncProviderMode? syncMode,
+    String? serverAuthToken,
   }) async {
     final prefs = await SharedPreferences.getInstance();
     _serverUrl = serverUrl.trim();
@@ -483,6 +550,10 @@ class LedgerController extends ChangeNotifier {
     if (syncMode != null) {
       _syncMode = syncMode;
       await prefs.setString(_prefSyncMode, _syncMode.wire);
+    }
+    if (serverAuthToken != null) {
+      _serverAuthToken = serverAuthToken.trim();
+      await prefs.setString(_prefServerAuthToken, _serverAuthToken);
     }
 
     await prefs.setString(_prefServerUrl, _serverUrl);
@@ -498,7 +569,7 @@ class LedgerController extends ChangeNotifier {
   }
 
   Future<BackupExportResult> exportBackupToDevice() async {
-    final result = await _localBackup.saveToDevice(
+    final result = await _backupGateway.saveToDevice(
       deviceId: _deviceId,
       businessName: _businessName,
       currency: _currency,
@@ -513,7 +584,7 @@ class LedgerController extends ChangeNotifier {
   }
 
   Future<BackupExportResult> shareBackupFile() async {
-    final result = await _localBackup.shareBackup(
+    final result = await _backupGateway.shareBackup(
       deviceId: _deviceId,
       businessName: _businessName,
       currency: _currency,
@@ -526,15 +597,23 @@ class LedgerController extends ChangeNotifier {
   }
 
   Future<BackupPayload?> pickLocalBackupFile() {
-    return _localBackup.pickAndParseBackupFile();
+    return _backupGateway.pickAndParseBackupFile();
   }
 
   Future<BackupImportResult> applyLocalBackup(
     BackupPayload payload, {
     required BackupImportMode mode,
   }) async {
-    final result = await _localBackup.importPayload(payload, mode: mode);
+    final result = await _backupGateway.importPayload(
+      payload,
+      mode: mode,
+      tombstoneNowMs: _nextHlcMs(),
+    );
     final prefs = await SharedPreferences.getInstance();
+    if (mode == BackupImportMode.replace) {
+      _lastSyncSeq = 0;
+      await prefs.setInt(_prefLastSyncSeq, 0);
+    }
     if (payload.businessName != null &&
         payload.businessName!.trim().isNotEmpty &&
         (mode == BackupImportMode.replace || _businessName == 'عمر كناش')) {
@@ -552,7 +631,7 @@ class LedgerController extends ChangeNotifier {
     return result;
   }
 
-  Future<bool> testServerConnection(String url) => _syncService.testConnection(url);
+  Future<bool> testServerConnection(String url) => _bloodServerSync.testConnection(url);
 
   @protected
   void cancelScheduledAutoSync() {
@@ -568,16 +647,31 @@ class LedgerController extends ChangeNotifier {
       notifyListeners();
       return;
     }
-    _nextAutoSyncAtMs = DateTime.now().add(_autoSyncDelay).millisecondsSinceEpoch;
-    _autoSyncTimer = Timer(_autoSyncDelay, () {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _firstDirtyAtMs ??= now;
+    final remainingMax = (_firstDirtyAtMs! + _maxAutoSyncWait.inMilliseconds) - now;
+    final delayMs = math.max(0, math.min(_autoSyncDelay.inMilliseconds, remainingMax));
+    _nextAutoSyncAtMs = now + delayMs;
+    _autoSyncTimer = Timer(Duration(milliseconds: delayMs), () {
       _autoSyncTimer = null;
       _nextAutoSyncAtMs = null;
+      _firstDirtyAtMs = null;
       unawaited(syncNow());
     });
     notifyListeners();
   }
 
-  Future<SyncResult?> syncNow({bool forceDownloadAll = false}) async {
+  Future<SyncResult?> syncNow({bool forceDownloadAll = false}) {
+    return _syncNowInternal(
+      forceDownloadAll: forceDownloadAll,
+      allowEpochRetry: true,
+    );
+  }
+
+  Future<SyncResult?> _syncNowInternal({
+    required bool forceDownloadAll,
+    required bool allowEpochRetry,
+  }) async {
     if (_syncInProgress) return null;
     if (_syncMode == SyncProviderMode.bloodServer && _serverUrl.trim().isEmpty) {
       _syncStatus = SyncStatus.error;
@@ -585,6 +679,7 @@ class LedgerController extends ChangeNotifier {
       notifyListeners();
       return SyncResult(
         ok: false,
+        recordsOk: false,
         serverTimeMs: _lastSyncMs,
         pushedContacts: 0,
         pushedTransactions: 0,
@@ -597,12 +692,14 @@ class LedgerController extends ChangeNotifier {
     }
 
     cancelScheduledAutoSync();
-    final syncStartedAtMs = DateTime.now().millisecondsSinceEpoch;
     _syncInProgress = true;
     _syncStatus = SyncStatus.syncing;
     _lastSyncError = null;
     notifyListeners();
 
+    bool retryEpoch = false;
+    String? nextEpochOnRetry;
+    SyncResult? resultToReturn;
     try {
       final result = _syncMode == SyncProviderMode.googleDrive
           ? await _googleDriveSync.syncAll(
@@ -610,33 +707,76 @@ class LedgerController extends ChangeNotifier {
               lastSyncMs: _lastSyncMs,
               forceDownloadAll: forceDownloadAll,
             )
-          : await _syncService.syncAll(
+          : await _bloodServerSync.syncAll(
               serverUrl: _serverUrl,
               deviceId: _deviceId,
-              lastSyncMs: forceDownloadAll ? 0 : _lastSyncMs,
+              lastSyncMs: _lastSyncMs,
+              lastSyncSeq: forceDownloadAll ? 0 : _lastSyncSeq,
+              authToken: _serverAuthToken,
+              expectedServerEpoch: _serverEpoch,
             );
-      if (result.ok) {
-        await _db.markSyncedUpTo(syncStartedAtMs);
+
+      if (result.serverEpochChanged && allowEpochRetry) {
+        _lastSyncSeq = 0;
+        _serverEpoch = result.serverEpoch;
+        nextEpochOnRetry = result.serverEpoch;
+        retryEpoch = true;
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setInt(_prefLastSyncSeq, 0);
+        await prefs.setString(_prefServerEpoch, _serverEpoch);
+      } else if (result.recordsOk) {
+        await _repo.markRecordsSynced(
+          contactVersions: result.syncedContactVersions,
+          txVersions: result.syncedTxVersions,
+        );
         _lastSyncMs = result.serverTimeMs;
+        if (result.serverSeq > _lastSyncSeq || forceDownloadAll) {
+          _lastSyncSeq = result.serverSeq;
+        }
+        if (result.serverEpoch.isNotEmpty) {
+          _serverEpoch = result.serverEpoch;
+        }
+        if (result.maxRemoteUpdatedAtMs > _hlcWatermarkMs) {
+          _hlcWatermarkMs = result.maxRemoteUpdatedAtMs;
+        }
         final prefs = await SharedPreferences.getInstance();
         await prefs.setInt(_prefLastSyncMs, _lastSyncMs);
+        await prefs.setInt(_prefLastSyncSeq, _lastSyncSeq);
+        if (_serverEpoch.isNotEmpty) {
+          await prefs.setString(_prefServerEpoch, _serverEpoch);
+        }
+        await prefs.setInt(_prefHlcWatermarkMs, _hlcWatermarkMs);
         await reload();
-        if (_unsyncedCount == 0) {
+
+        if (!result.ok) {
+          _syncStatus = SyncStatus.pending;
+          _lastSyncError = result.mediaError ?? result.errorMessage;
+          scheduleAutoSync();
+        } else if (_unsyncedCount == 0) {
           _syncStatus = SyncStatus.synced;
           _lastSyncError = null;
+          _firstDirtyAtMs = null;
         } else {
           _syncStatus = SyncStatus.pending;
           scheduleAutoSync();
         }
+        resultToReturn = result;
       } else {
         _syncStatus = SyncStatus.offline;
         _lastSyncError = result.errorMessage;
+        resultToReturn = result;
       }
-      return result;
     } finally {
       _syncInProgress = false;
       notifyListeners();
     }
+    if (retryEpoch && nextEpochOnRetry != null) {
+      return _syncNowInternal(
+        forceDownloadAll: true,
+        allowEpochRetry: false,
+      );
+    }
+    return resultToReturn;
   }
 
   @override

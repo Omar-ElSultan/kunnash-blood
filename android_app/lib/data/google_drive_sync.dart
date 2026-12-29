@@ -1,13 +1,14 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import 'package:http/http.dart' as http;
 
-import '../core/blood_engine.dart';
 import '../models/ledger_models.dart';
 import 'local_db.dart';
+import 'media_sync_helper.dart';
 import 'sync_service.dart';
 
 class GoogleAccountInfo {
@@ -22,6 +23,18 @@ class GoogleAccountInfo {
   final String? photoUrl;
 }
 
+class DriveFileMeta {
+  const DriveFileMeta({
+    required this.id,
+    required this.name,
+    this.modifiedTime,
+  });
+
+  final String id;
+  final String name;
+  final String? modifiedTime;
+}
+
 /// Pure Google Drive REST v3 helper (unit-testable with MockClient).
 class GoogleDriveClient {
   GoogleDriveClient({http.Client? httpClient}) : _http = httpClient ?? http.Client();
@@ -29,7 +42,65 @@ class GoogleDriveClient {
   static const String ledgerFileName = 'kunnash_ledger_v1.json';
   static String imageFileName(String imageId) => 'kunnash_img_$imageId.json';
 
+  static String deviceLedgerFileName(String deviceId) {
+    if (!isSafeAssetId(deviceId)) {
+      throw ArgumentError.value(deviceId, 'deviceId', 'Unsafe device ID');
+    }
+    return 'kunnash_device_$deviceId.json';
+  }
+
   final http.Client _http;
+
+  Future<List<DriveFileMeta>> listAppDataFiles(
+    Map<String, String> authHeaders,
+  ) async {
+    final results = <DriveFileMeta>[];
+    String? pageToken;
+
+    do {
+      final params = <String, String>{
+        'spaces': 'appDataFolder',
+        'q': 'trashed = false',
+        'fields': 'nextPageToken,files(id,name,modifiedTime)',
+        'pageSize': '100',
+      };
+      if (pageToken != null && pageToken.isNotEmpty) {
+        params['pageToken'] = pageToken;
+      }
+      final uri = Uri.https('www.googleapis.com', '/drive/v3/files', params);
+      final resp = await _http
+          .get(uri, headers: authHeaders)
+          .timeout(const Duration(seconds: 20));
+      if (resp.statusCode != 200) {
+        throw HttpException(
+          'Drive list failed (${resp.statusCode}): ${utf8.decode(resp.bodyBytes)}',
+        );
+      }
+      final data = jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
+      final files = data['files'] as List?;
+      if (files != null) {
+        for (final item in files) {
+          if (item is Map<String, dynamic>) {
+            final id = item['id'] as String?;
+            final name = item['name'] as String?;
+            if (id != null && id.isNotEmpty && name != null && name.isNotEmpty) {
+              results.add(
+                DriveFileMeta(
+                  id: id,
+                  name: name,
+                  modifiedTime: item['modifiedTime'] as String?,
+                ),
+              );
+            }
+          }
+        }
+      }
+      final next = data['nextPageToken'] as String?;
+      pageToken = (next != null && next.isNotEmpty) ? next : null;
+    } while (pageToken != null);
+
+    return results;
+  }
 
   Future<String?> findFileId(
     Map<String, String> authHeaders,
@@ -150,9 +221,11 @@ class GoogleDriveSyncService {
     LocalDatabase? db,
     GoogleDriveClient? client,
     GoogleSignIn? googleSignIn,
+    Future<Map<String, String>?> Function()? authHeadersProvider,
   })  : _db = db ?? LocalDatabase.instance,
         _client = client ?? GoogleDriveClient(),
-        _googleSignInOverride = googleSignIn;
+        _googleSignInOverride = googleSignIn,
+        _authHeadersProvider = authHeadersProvider;
 
   static const List<String> _scopes = [
     'https://www.googleapis.com/auth/drive.appdata',
@@ -161,6 +234,7 @@ class GoogleDriveSyncService {
   final LocalDatabase _db;
   final GoogleDriveClient _client;
   final GoogleSignIn? _googleSignInOverride;
+  final Future<Map<String, String>?> Function()? _authHeadersProvider;
   GoogleSignIn? _lazySignIn;
 
   GoogleSignIn get _googleSignIn =>
@@ -218,17 +292,36 @@ class GoogleDriveSyncService {
     }
   }
 
+  DriveFileMeta? _pickMostRecent(List<DriveFileMeta>? list) {
+    if (list == null || list.isEmpty) return null;
+    DriveFileMeta best = list.first;
+    for (final item in list.skip(1)) {
+      final a = item.modifiedTime ?? '';
+      final b = best.modifiedTime ?? '';
+      if (a.compareTo(b) > 0) best = item;
+    }
+    return best;
+  }
+
   Future<SyncResult> syncAll({
     required String deviceId,
     required int lastSyncMs,
     bool forceDownloadAll = false,
   }) async {
     try {
-      var user = _googleSignIn.currentUser;
-      user ??= await _googleSignIn.signInSilently();
-      if (user == null) {
+      final Map<String, String>? authHeaders;
+      if (_authHeadersProvider != null) {
+        authHeaders = await _authHeadersProvider();
+      } else {
+        var user = _googleSignIn.currentUser;
+        user ??= await _googleSignIn.signInSilently();
+        authHeaders = user == null ? null : await user.authHeaders;
+      }
+
+      if (authHeaders == null) {
         return SyncResult(
           ok: false,
+          recordsOk: false,
           serverTimeMs: lastSyncMs,
           pushedContacts: 0,
           pushedTransactions: 0,
@@ -240,131 +333,148 @@ class GoogleDriveSyncService {
         );
       }
 
-      final authHeaders = await user.authHeaders;
-      final ledgerFileId = await _client.findFileId(
-        authHeaders,
-        GoogleDriveClient.ledgerFileName,
-      );
+      // 1. List appDataFolder once (paginated) and index by filename.
+      final allFiles = await _client.listAppDataFiles(authHeaders);
+      final filesByName = <String, List<DriveFileMeta>>{};
+      for (final f in allFiles) {
+        filesByName.putIfAbsent(f.name, () => []).add(f);
+      }
+
+      final ownFileName = GoogleDriveClient.deviceLedgerFileName(deviceId);
+      final localHasNoContacts = (await _db.getAllContacts(includeDeleted: true)).isEmpty;
+
+      // 2. Download and LWW-merge all per-device ledger files plus legacy v1 seed.
+      final filesToRead = <DriveFileMeta>[];
+      for (final entry in filesByName.entries) {
+        final name = entry.key;
+        final isLegacy = name == GoogleDriveClient.ledgerFileName;
+        final isDevice = name.startsWith('kunnash_device_') && name.endsWith('.json');
+        if (!isLegacy && !isDevice) continue;
+        if (name == ownFileName && !forceDownloadAll && !localHasNoContacts) continue;
+        filesToRead.addAll(entry.value);
+      }
 
       int pulledContacts = 0;
       int pulledTxs = 0;
-      if (ledgerFileId != null) {
-        final remoteText = await _client.downloadTextFile(authHeaders, ledgerFileId);
-        if (remoteText != null && remoteText.trim().isNotEmpty) {
-          final parsed = jsonDecode(remoteText) as Map<String, dynamic>;
-          final remoteContacts = (parsed['contacts'] as List?) ?? const [];
-          for (final item in remoteContacts) {
-            if (item is Map<String, dynamic>) {
-              final changed = await _db.mergeRemoteContact(Contact.fromJson(item));
-              if (changed || forceDownloadAll) pulledContacts += changed ? 1 : 0;
-            }
+      int maxRemoteUpdatedAtMs = 0;
+
+      for (final meta in filesToRead) {
+        final remoteText = await _client.downloadTextFile(authHeaders, meta.id);
+        if (remoteText == null || remoteText.trim().isEmpty) continue;
+        final parsed = jsonDecode(remoteText) as Map<String, dynamic>;
+        final remoteContacts = (parsed['contacts'] as List?) ?? const [];
+        for (final item in remoteContacts) {
+          if (item is Map<String, dynamic>) {
+            final remote = Contact.fromRemoteJson(item);
+            maxRemoteUpdatedAtMs = math.max(maxRemoteUpdatedAtMs, remote.updatedAtMs);
+            final changed = await _db.mergeRemoteContact(remote);
+            if (changed) pulledContacts += 1;
           }
-          final remoteTxs = (parsed['transactions'] as List?) ?? const [];
-          for (final item in remoteTxs) {
-            if (item is Map<String, dynamic>) {
-              final changed =
-                  await _db.mergeRemoteTransaction(LedgerTransaction.fromJson(item));
-              if (changed) pulledTxs += 1;
-            }
+        }
+        final remoteTxs = (parsed['transactions'] as List?) ?? const [];
+        for (final item in remoteTxs) {
+          if (item is Map<String, dynamic>) {
+            final remote = LedgerTransaction.fromRemoteJson(item);
+            maxRemoteUpdatedAtMs = math.max(maxRemoteUpdatedAtMs, remote.updatedAtMs);
+            final changed = await _db.mergeRemoteTransaction(remote);
+            if (changed) pulledTxs += 1;
           }
         }
       }
 
-      // Upload pending local note & avatar images.
-      final pendingUploads = await _db.getPendingUploads();
-      int uploadedImages = 0;
-      for (final row in pendingUploads) {
-        final imageId = row['image_id'] as String;
-        final localPath = row['local_path'] as String;
-        final mime = row['mime'] as String? ?? 'image/jpeg';
-        final file = File(localPath);
-        if (!await file.exists()) {
-          await _db.markImageUploaded(imageId);
-          continue;
-        }
-        final bytes = await file.readAsBytes();
-        final fileName = GoogleDriveClient.imageFileName(imageId);
-        final existingImgId = await _client.findFileId(authHeaders, fileName);
-        final payload = jsonEncode({
-          'id': imageId,
-          'mime': mime,
-          'data_b64': base64Encode(bytes),
+      // 3. Capture dirty records; upload this device's file only if dirty or missing on Drive.
+      final dirtyContacts = await _db.getUnsyncedContacts();
+      final dirtyTxs = await _db.getUnsyncedTransactions();
+      final pushedContactVersions = <String, int>{
+        for (final c in dirtyContacts) c.id: c.updatedAtMs,
+      };
+      final pushedTxVersions = <String, int>{
+        for (final t in dirtyTxs) t.id: t.updatedAtMs,
+      };
+
+      final existingOwn = _pickMostRecent(filesByName[ownFileName]);
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      int pushedContactsCount = 0;
+      int pushedTxsCount = 0;
+      if (dirtyContacts.isNotEmpty || dirtyTxs.isNotEmpty || existingOwn == null) {
+        final allContacts = await _db.getAllContacts(includeDeleted: true);
+        final allTxs = await _db.getAllTransactions(includeDeleted: true);
+        final snapshot = jsonEncode({
+          'version': 1,
+          'device_id': deviceId,
+          'updated_at_ms': nowMs,
+          'contacts': allContacts.map((c) => c.toJson()).toList(),
+          'transactions': allTxs.map((t) => t.toJson()).toList(),
         });
         await _client.upsertJsonFile(
           authHeaders,
-          fileName: fileName,
-          jsonContent: payload,
-          existingFileId: existingImgId,
+          fileName: ownFileName,
+          jsonContent: snapshot,
+          existingFileId: existingOwn?.id,
         );
-        await _db.markImageUploaded(imageId);
-        uploadedImages += 1;
+        pushedContactsCount = allContacts.length;
+        pushedTxsCount = allTxs.length;
       }
 
-      // Download any missing images referenced by transactions or contact avatars.
-      int downloadedImages = 0;
-      final neededIds = <String>{};
-      final activeTxs = await _db.getAllTransactions();
-      for (final tx in activeTxs) {
-        if (tx.imageId.isEmpty) continue;
-        final missing = tx.imagePath.isEmpty || !await File(tx.imagePath).exists();
-        if (missing) neededIds.add(tx.imageId);
-      }
-      final activeContacts = await _db.getAllContacts();
-      for (final c in activeContacts) {
-        if (c.avatarImageId.isEmpty) continue;
-        final missing =
-            c.avatarImagePath.isEmpty || !await File(c.avatarImagePath).exists();
-        if (missing) neededIds.add(c.avatarImageId);
-      }
-
-      for (final imageId in neededIds) {
-        final fileName = GoogleDriveClient.imageFileName(imageId);
-        final remoteImgFileId = await _client.findFileId(authHeaders, fileName);
-        if (remoteImgFileId == null) continue;
-        final imgJson = await _client.downloadTextFile(authHeaders, remoteImgFileId);
-        if (imgJson == null || imgJson.trim().isEmpty) continue;
-        final imgMap = jsonDecode(imgJson) as Map<String, dynamic>;
-        final mime = imgMap['mime'] as String? ?? 'image/jpeg';
-        final b64 = imgMap['data_b64'] as String? ?? '';
-        if (b64.isEmpty) continue;
-        await _db.saveDownloadedImage(imageId, mime, b64);
-        downloadedImages += 1;
-      }
-
-      // Push full merged snapshot (including tombstones) back to appDataFolder.
-      final allContacts = await _db.getAllContacts(includeDeleted: true);
-      final allTxs = await _db.getAllTransactions(includeDeleted: true);
-      final nowMs = DateTime.now().millisecondsSinceEpoch;
-      final snapshot = jsonEncode({
-        'version': 1,
-        'device_id': deviceId,
-        'updated_at_ms': nowMs,
-        'contacts': allContacts.map((c) => c.toJson()).toList(),
-        'transactions': allTxs.map((t) => t.toJson()).toList(),
-      });
-      await _client.upsertJsonFile(
-        authHeaders,
-        fileName: GoogleDriveClient.ledgerFileName,
-        jsonContent: snapshot,
-        existingFileId: ledgerFileId,
+      // 4. Sync image attachments using the pre-fetched Drive index (zero N+1 lookups).
+      final media = await syncMediaAttachments(
+        db: _db,
+        upload: (imageId, mime, bytes) async {
+          final fileName = GoogleDriveClient.imageFileName(imageId);
+          final existingImg = _pickMostRecent(filesByName[fileName]);
+          final payload = jsonEncode({
+            'id': imageId,
+            'mime': mime,
+            'data_b64': base64Encode(bytes),
+          });
+          final savedId = await _client.upsertJsonFile(
+            authHeaders!,
+            fileName: fileName,
+            jsonContent: payload,
+            existingFileId: existingImg?.id,
+          );
+          filesByName.putIfAbsent(fileName, () => []).add(
+            DriveFileMeta(id: savedId, name: fileName),
+          );
+          return true;
+        },
+        download: (imageId) async {
+          final fileName = GoogleDriveClient.imageFileName(imageId);
+          final remoteImg = _pickMostRecent(filesByName[fileName]);
+          if (remoteImg == null) return null;
+          final imgJson = await _client.downloadTextFile(authHeaders!, remoteImg.id);
+          if (imgJson == null || imgJson.trim().isEmpty) return null;
+          final imgMap = jsonDecode(imgJson) as Map<String, dynamic>;
+          final mime = imgMap['mime'] as String? ?? 'image/jpeg';
+          final b64 = imgMap['data_b64'] as String? ?? '';
+          if (b64.isEmpty) return null;
+          return (mime: mime, dataB64: b64);
+        },
+        forceDownloadMissing: forceDownloadAll,
       );
 
-      // Ensure native Blood core symbol remains linked/verified during sync.
-      BloodEngine.instance.engineVersion;
-
+      final allOk = media.failedImageUploads == 0 && media.mediaError == null;
       return SyncResult(
-        ok: true,
+        ok: allOk,
+        recordsOk: true,
         serverTimeMs: nowMs,
-        pushedContacts: allContacts.length,
-        pushedTransactions: allTxs.length,
+        maxRemoteUpdatedAtMs: maxRemoteUpdatedAtMs,
+        pushedContacts: pushedContactsCount,
+        pushedTransactions: pushedTxsCount,
         pulledContacts: pulledContacts,
         pulledTransactions: pulledTxs,
-        uploadedImages: uploadedImages,
-        downloadedImages: downloadedImages,
+        uploadedImages: media.uploadedImages,
+        downloadedImages: media.downloadedImages,
+        failedImageUploads: media.failedImageUploads,
+        mediaError: media.mediaError,
+        syncedContactVersions: pushedContactVersions,
+        syncedTxVersions: pushedTxVersions,
+        errorMessage: media.mediaError,
       );
     } on SocketException catch (e) {
       return SyncResult(
         ok: false,
+        recordsOk: false,
         serverTimeMs: lastSyncMs,
         pushedContacts: 0,
         pushedTransactions: 0,
@@ -377,6 +487,7 @@ class GoogleDriveSyncService {
     } on HttpException catch (e) {
       return SyncResult(
         ok: false,
+        recordsOk: false,
         serverTimeMs: lastSyncMs,
         pushedContacts: 0,
         pushedTransactions: 0,
@@ -389,6 +500,7 @@ class GoogleDriveSyncService {
     } catch (e) {
       return SyncResult(
         ok: false,
+        recordsOk: false,
         serverTimeMs: lastSyncMs,
         pushedContacts: 0,
         pushedTransactions: 0,

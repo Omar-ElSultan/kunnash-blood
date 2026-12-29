@@ -12,6 +12,7 @@ pub struct Contact {
     pub deleted: bool = false
     pub avatar_preset: str = ""
     pub avatar_image_id: str = ""
+    pub sync_seq: i64 = 0
 }
 
 /// Ledger transaction record with optional text note and image attachment ID.
@@ -27,6 +28,7 @@ pub struct LedgerTx {
     pub created_at_ms: i64
     pub updated_at_ms: i64
     pub deleted: bool = false
+    pub sync_seq: i64 = 0
 }
 
 /// Contact paired with server-computed aggregate totals.
@@ -52,7 +54,8 @@ pub struct HealthResponse {
 @derive(std.Json)
 pub struct SyncRequest {
     pub device_id: str
-    pub since_ms: i64
+    pub since_ms: i64 = 0
+    pub since_seq: i64 = 0
     pub contacts: Vec<Contact>
     pub transactions: Vec<LedgerTx>
 }
@@ -60,10 +63,16 @@ pub struct SyncRequest {
 @derive(std.Json)
 pub struct SyncResponse {
     pub server_time_ms: i64
+    pub server_seq: i64
+    pub store_epoch: str
     pub contacts: Vec<Contact>
     pub transactions: Vec<LedgerTx>
     pub applied_contacts: i64
     pub applied_transactions: i64
+    pub accepted_contact_ids: Vec<str>
+    pub accepted_tx_ids: Vec<str>
+    pub rejected_contact_ids: Vec<str>
+    pub rejected_tx_ids: Vec<str>
 }
 
 @derive(std.Json)
@@ -91,10 +100,8 @@ pub struct ErrorBody {
     pub error: str
 }
 
-/// In-memory mirror persisted to SQLite (`data/kunnash.db`) on every mutation.
-pub struct StoreState {
-    pub contacts: Vec<Contact>
-    pub transactions: Vec<LedgerTx>
+/// Configuration for the SQLite-backed Blood server store (no RAM mirror).
+pub struct StoreConfig {
     pub db_path: str
     pub uploads_dir: str
 }
@@ -120,7 +127,7 @@ pub fn lww_winner(
     }
 }
 
-/// Validates an upload ID contains only ASCII letters, digits, `_`, or `-` (1..=96 bytes).
+/// Validates an upload/asset ID contains only ASCII letters, digits, `_`, or `-` (1..=96 bytes).
 pub fn is_safe_upload_id(id: str) -> bool {
     let n = id.len()
     if n == 0 || n > 96 {
@@ -144,167 +151,36 @@ pub fn is_valid_amount(amount_piasters: i64) -> bool {
     amount_piasters > 0 && amount_piasters <= 999_999_999_99
 }
 
-/// Merges incoming contacts and transactions into `state` using LWW rules.
-/// Returns (applied_contacts, applied_transactions).
-pub fn merge_sync(
-    mut state: StoreState,
-    incoming_contacts: Vec<Contact>,
-    incoming_txs: Vec<LedgerTx>,
-) -> (i64, i64) {
-    let applied_c: i64 = 0
-    for inc in incoming_contacts {
-        if inc.id.is_empty() {
-            continue
-        }
-        let found: i64 = -1
-        for i in 0..state.contacts.len() {
-            if state.contacts[i].id == inc.id {
-                found = i.to_i64()
-                break
-            }
-        }
-        if found < 0 {
-            state.contacts.push(inc.clone())
-            applied_c += 1
-        } else {
-            let idx = found.to_u64()
-            let cur = state.contacts[idx].clone()
-            if lww_winner(cur.updated_at_ms, inc.updated_at_ms, cur.deleted, inc.deleted) == 2 {
-                state.contacts[idx] = inc.clone()
-                applied_c += 1
-            }
-        }
+/// Constant-time bearer token check. Empty `expected_token` allows unauthenticated access.
+pub fn is_authorized_bearer(provided: Option<str>, expected_token: str) -> bool {
+    if expected_token.is_empty() {
+        return true
     }
-
-    let applied_t: i64 = 0
-    for inc in incoming_txs {
-        if inc.id.is_empty() || inc.contact_id.is_empty() {
-            continue
+    match provided {
+        .Some(tok) => {
+            std.crypto.ct_eq(
+                std.bytes.of_str(tok).view_of(),
+                std.bytes.of_str(expected_token).view_of(),
+            )
         }
-        if !inc.deleted && !is_valid_amount(inc.amount_piasters) {
-            continue
-        }
-        let found: i64 = -1
-        for i in 0..state.transactions.len() {
-            if state.transactions[i].id == inc.id {
-                found = i.to_i64()
-                break
-            }
-        }
-        if found < 0 {
-            state.transactions.push(inc.clone())
-            applied_t += 1
-        } else {
-            let idx = found.to_u64()
-            let cur = state.transactions[idx].clone()
-            if lww_winner(cur.updated_at_ms, inc.updated_at_ms, cur.deleted, inc.deleted) == 2 {
-                state.transactions[idx] = inc.clone()
-                applied_t += 1
-            }
-        }
+        .None => false
     }
-
-    (applied_c, applied_t)
 }
 
-/// Computes non-deleted contact summaries with total_given, total_received, and net balance.
-pub fn build_contact_views(state: StoreState) -> Vec<ContactView> {
-    let out: Vec<ContactView> = []
-    for c in state.contacts {
-        if c.deleted {
-            continue
-        }
-        let given: i64 = 0
-        let recv: i64 = 0
-        for tx in state.transactions {
-            if tx.deleted || tx.contact_id != c.id {
-                continue
-            }
-            if tx.direction == "gave" {
-                given += tx.amount_piasters
-            } else if tx.direction == "took" {
-                recv += tx.amount_piasters
-            }
-        }
-        out.push(ContactView {
-            id: c.id.clone(),
-            ledger_type: c.ledger_type.clone(),
-            name: c.name.clone(),
-            phone: c.phone.clone(),
-            total_given: given,
-            total_received: recv,
-            balance: given - recv,
-            updated_at_ms: c.updated_at_ms,
-        })
-    }
-    out
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
 }
 
-/// Collects contacts updated after `since_ms` (or all when `since_ms <= 0`).
-pub fn contacts_since(state: StoreState, since_ms: i64) -> Vec<Contact> {
-    let out: Vec<Contact> = []
-    for c in state.contacts {
-        if since_ms <= 0 || c.updated_at_ms > since_ms {
-            out.push(c.clone())
-        }
+priv fn bytes_to_hex(raw: Vec<u8>) -> str {
+    let out: Vec<u8> = []
+    for i in 0..raw.len() {
+        let b = raw[i]
+        out.push(hex_nibble(b >> 4))
+        out.push(hex_nibble(b & 0x0fu8))
     }
-    out
-}
-
-/// Collects transactions updated after `since_ms` (or all when `since_ms <= 0`).
-pub fn txs_since(state: StoreState, since_ms: i64) -> Vec<LedgerTx> {
-    let out: Vec<LedgerTx> = []
-    for tx in state.transactions {
-        if since_ms <= 0 || tx.updated_at_ms > since_ms {
-            out.push(tx.clone())
-        }
+    std.text.from_utf8_slice(out.view_of()) catch {
+        std.Malformed { .. } => ""
     }
-    out
-}
-
-/// Lists non-deleted transactions, optionally filtered by `contact_id`.
-pub fn list_active_txs(state: StoreState, contact_filter: str) -> Vec<LedgerTx> {
-    let out: Vec<LedgerTx> = []
-    for tx in state.transactions {
-        if tx.deleted {
-            continue
-        }
-        if !contact_filter.is_empty() && tx.contact_id != contact_filter {
-            continue
-        }
-        out.push(tx.clone())
-    }
-    out
-}
-
-priv fn ensure_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = db.exec(
-        """
-        CREATE TABLE IF NOT EXISTS contacts (
-            id TEXT PRIMARY KEY,
-            ledger_type TEXT NOT NULL,
-            name TEXT NOT NULL,
-            phone TEXT NOT NULL,
-            created_at_ms INTEGER NOT NULL,
-            updated_at_ms INTEGER NOT NULL,
-            deleted INTEGER NOT NULL,
-            avatar_preset TEXT NOT NULL DEFAULT '',
-            avatar_image_id TEXT NOT NULL DEFAULT ''
-        );
-        CREATE TABLE IF NOT EXISTS transactions (
-            id TEXT PRIMARY KEY,
-            contact_id TEXT NOT NULL,
-            direction TEXT NOT NULL,
-            amount_piasters INTEGER NOT NULL,
-            note TEXT NOT NULL,
-            image_id TEXT NOT NULL,
-            occurred_at_ms INTEGER NOT NULL,
-            created_at_ms INTEGER NOT NULL,
-            updated_at_ms INTEGER NOT NULL,
-            deleted INTEGER NOT NULL
-        );
-        """
-    )?
 }
 
 priv fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
@@ -323,105 +199,433 @@ priv fn cell_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 {
     }
 }
 
-/// Initializes SQLite schema and loads persisted contacts & transactions.
-pub fn load_store(db_path: str, uploads_dir: str) -> StoreState needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(db_path)?
-    defer {
-        bsqlite.Database.close(move db)
+priv fn has_column(mut db: bsqlite.Database, table: str, col_name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("PRAGMA table_info($table)")?
+    for r in 0..rows.len() {
+        if cell_str(rows, r, 1) == col_name {
+            return true
+        }
     }
-    ensure_schema(mut db)?
+    false
+}
 
-    let contacts: Vec<Contact> = []
-    let c_rows = db.query(
-        "SELECT id, ledger_type, name, phone, created_at_ms, updated_at_ms, deleted, avatar_preset, avatar_image_id FROM contacts"
-    )?
-    for r in 0..c_rows.len() {
-        contacts.push(Contact {
-            id: cell_str(c_rows, r, 0),
-            ledger_type: cell_str(c_rows, r, 1),
-            name: cell_str(c_rows, r, 2),
-            phone: cell_str(c_rows, r, 3),
-            created_at_ms: cell_i64(c_rows, r, 4),
-            updated_at_ms: cell_i64(c_rows, r, 5),
-            deleted: cell_i64(c_rows, r, 6) != 0,
-            avatar_preset: cell_str(c_rows, r, 7),
-            avatar_image_id: cell_str(c_rows, r, 8),
-        })
-    }
-
-    let txs: Vec<LedgerTx> = []
-    let t_rows = db.query(
-        "SELECT id, contact_id, direction, amount_piasters, note, image_id, occurred_at_ms, created_at_ms, updated_at_ms, deleted FROM transactions"
-    )?
-    for r in 0..t_rows.len() {
-        txs.push(LedgerTx {
-            id: cell_str(t_rows, r, 0),
-            contact_id: cell_str(t_rows, r, 1),
-            direction: cell_str(t_rows, r, 2),
-            amount_piasters: cell_i64(t_rows, r, 3),
-            note: cell_str(t_rows, r, 4),
-            image_id: cell_str(t_rows, r, 5),
-            occurred_at_ms: cell_i64(t_rows, r, 6),
-            created_at_ms: cell_i64(t_rows, r, 7),
-            updated_at_ms: cell_i64(t_rows, r, 8),
-            deleted: cell_i64(t_rows, r, 9) != 0,
-        })
-    }
-
-    StoreState {
-        contacts: contacts,
-        transactions: txs,
-        db_path: db_path.clone(),
-        uploads_dir: uploads_dir.clone(),
+priv fn read_meta(mut db: bsqlite.Database, key: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key)]
+    let rows = db.query_params("SELECT value FROM meta WHERE key = ?", params.view_of())?
+    if rows.len() == 0 {
+        .None
+    } else {
+        .Some(cell_str(rows, 0, 0))
     }
 }
 
-/// Persists all contacts and transactions into SQLite inside one transaction.
-pub fn persist_store(state: StoreState) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(state.db_path)?
-    defer {
+priv fn write_meta(mut db: bsqlite.Database, key: str, value: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(key),
+        bsqlite.OwnedVal.text(value),
+    ]
+    let _ = db.exec_params("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", params.view_of())?
+}
+
+priv fn read_last_seq(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    match read_meta(mut db, "last_seq")? {
+        .Some(s) => std.num.parse_i64(s) catch {
+            std.Malformed { .. } => 0
+            std.Overflow { .. } => 0
+        }
+        .None => 0
+    }
+}
+
+/// Opens a SQLite database with a 5-second busy timeout and WAL journaling.
+pub fn open_db(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(db_path)?
+    errdefer {
         bsqlite.Database.close(move db)
     }
-    ensure_schema(mut db)?
+    bsqlite.Database.set_busy_timeout(mut db, std.time.millis(5000))
+    let _ = db.exec("PRAGMA journal_mode=WAL;")?
+    db
+}
 
-    let _ = db.exec("BEGIN")?
-    for c in state.contacts {
-        let del_int: i64 = if c.deleted { 1 } else { 0 }
-        let params: Vec<bsqlite.OwnedVal> = [
-            bsqlite.OwnedVal.text(c.id),
-            bsqlite.OwnedVal.text(c.ledger_type),
-            bsqlite.OwnedVal.text(c.name),
-            bsqlite.OwnedVal.text(c.phone),
-            bsqlite.OwnedVal.Int(c.created_at_ms),
-            bsqlite.OwnedVal.Int(c.updated_at_ms),
-            bsqlite.OwnedVal.Int(del_int),
-            bsqlite.OwnedVal.text(c.avatar_preset),
-            bsqlite.OwnedVal.text(c.avatar_image_id),
-        ]
-        db.exec_params(
-            "INSERT OR REPLACE INTO contacts (id, ledger_type, name, phone, created_at_ms, updated_at_ms, deleted, avatar_preset, avatar_image_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params.view_of(),
-        )?
+/// Creates or upgrades the SQLite schema, ensures `store_epoch`, and backfills `sync_seq`.
+pub fn ensure_schema(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error, std.os.Errno } {
+    let _ = db.exec(
+        """
+        CREATE TABLE IF NOT EXISTS contacts (
+            id TEXT PRIMARY KEY,
+            ledger_type TEXT NOT NULL,
+            name TEXT NOT NULL,
+            phone TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            deleted INTEGER NOT NULL,
+            avatar_preset TEXT NOT NULL DEFAULT '',
+            avatar_image_id TEXT NOT NULL DEFAULT '',
+            sync_seq INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS transactions (
+            id TEXT PRIMARY KEY,
+            contact_id TEXT NOT NULL,
+            direction TEXT NOT NULL,
+            amount_piasters INTEGER NOT NULL,
+            note TEXT NOT NULL,
+            image_id TEXT NOT NULL,
+            occurred_at_ms INTEGER NOT NULL,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            deleted INTEGER NOT NULL,
+            sync_seq INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        """
+    )?
+
+    if !has_column(mut db, "contacts", "sync_seq")? {
+        let _ = db.exec("ALTER TABLE contacts ADD COLUMN sync_seq INTEGER NOT NULL DEFAULT 0")?
+    }
+    if !has_column(mut db, "transactions", "sync_seq")? {
+        let _ = db.exec("ALTER TABLE transactions ADD COLUMN sync_seq INTEGER NOT NULL DEFAULT 0")?
     }
 
-    for tx in state.transactions {
-        let del_int: i64 = if tx.deleted { 1 } else { 0 }
-        let params: Vec<bsqlite.OwnedVal> = [
-            bsqlite.OwnedVal.text(tx.id),
-            bsqlite.OwnedVal.text(tx.contact_id),
-            bsqlite.OwnedVal.text(tx.direction),
-            bsqlite.OwnedVal.Int(tx.amount_piasters),
-            bsqlite.OwnedVal.text(tx.note),
-            bsqlite.OwnedVal.text(tx.image_id),
-            bsqlite.OwnedVal.Int(tx.occurred_at_ms),
-            bsqlite.OwnedVal.Int(tx.created_at_ms),
-            bsqlite.OwnedVal.Int(tx.updated_at_ms),
-            bsqlite.OwnedVal.Int(del_int),
-        ]
-        db.exec_params(
-            "INSERT OR REPLACE INTO transactions (id, contact_id, direction, amount_piasters, note, image_id, occurred_at_ms, created_at_ms, updated_at_ms, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params.view_of(),
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_contacts_seq ON contacts(sync_seq)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_tx_seq ON transactions(sync_seq)")?
+
+    let _: i64 = db.transaction_immediate<i64>({ mut txdb =>
+        if read_meta(mut txdb, "store_epoch")? is .None {
+            let rand_bytes = std.sys.Random.bytes(16)?
+            let epoch = bytes_to_hex(rand_bytes)
+            write_meta(mut txdb, "store_epoch", epoch)?
+        }
+
+        let last_seq = read_last_seq(mut txdb)?
+
+        let c_rows = txdb.query(
+            "SELECT id FROM contacts WHERE sync_seq = 0 ORDER BY updated_at_ms ASC, id ASC"
+        )?
+        for r in 0..c_rows.len() {
+            let cid = cell_str(c_rows, r, 0)
+            last_seq += 1
+            let p: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(last_seq),
+                bsqlite.OwnedVal.text(cid),
+            ]
+            txdb.exec_params("UPDATE contacts SET sync_seq = ? WHERE id = ?", p.view_of())?
+        }
+
+        let t_rows = txdb.query(
+            "SELECT id FROM transactions WHERE sync_seq = 0 ORDER BY updated_at_ms ASC, id ASC"
+        )?
+        for r in 0..t_rows.len() {
+            let tid = cell_str(t_rows, r, 0)
+            last_seq += 1
+            let p: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(last_seq),
+                bsqlite.OwnedVal.text(tid),
+            ]
+            txdb.exec_params("UPDATE transactions SET sync_seq = ? WHERE id = ?", p.view_of())?
+        }
+
+        write_meta(mut txdb, "last_seq", std.text.show(last_seq))?
+        0
+    })?
+}
+
+priv fn contact_from_row(rows: bsqlite.RowSet, r: u64) -> Contact {
+    Contact {
+        id: cell_str(rows, r, 0),
+        ledger_type: cell_str(rows, r, 1),
+        name: cell_str(rows, r, 2),
+        phone: cell_str(rows, r, 3),
+        created_at_ms: cell_i64(rows, r, 4),
+        updated_at_ms: cell_i64(rows, r, 5),
+        deleted: cell_i64(rows, r, 6) != 0,
+        avatar_preset: cell_str(rows, r, 7),
+        avatar_image_id: cell_str(rows, r, 8),
+        sync_seq: cell_i64(rows, r, 9),
+    }
+}
+
+priv fn tx_from_row(rows: bsqlite.RowSet, r: u64) -> LedgerTx {
+    LedgerTx {
+        id: cell_str(rows, r, 0),
+        contact_id: cell_str(rows, r, 1),
+        direction: cell_str(rows, r, 2),
+        amount_piasters: cell_i64(rows, r, 3),
+        note: cell_str(rows, r, 4),
+        image_id: cell_str(rows, r, 5),
+        occurred_at_ms: cell_i64(rows, r, 6),
+        created_at_ms: cell_i64(rows, r, 7),
+        updated_at_ms: cell_i64(rows, r, 8),
+        deleted: cell_i64(rows, r, 9) != 0,
+        sync_seq: cell_i64(rows, r, 10),
+    }
+}
+
+/// Fetches contacts updated after `since_seq` (or `since_ms` fallback for v1 clients).
+pub fn contacts_since_seq_db(
+    mut db: bsqlite.Database,
+    since_seq: i64,
+    since_ms: i64,
+) -> Vec<Contact> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = if since_seq > 0 {
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(since_seq)]
+        db.query_params(
+            "SELECT id, ledger_type, name, phone, created_at_ms, updated_at_ms, deleted, avatar_preset, avatar_image_id, sync_seq FROM contacts WHERE sync_seq > ? ORDER BY sync_seq ASC",
+            p.view_of(),
+        )?
+    } else if since_ms > 0 {
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(since_ms)]
+        db.query_params(
+            "SELECT id, ledger_type, name, phone, created_at_ms, updated_at_ms, deleted, avatar_preset, avatar_image_id, sync_seq FROM contacts WHERE updated_at_ms > ? ORDER BY sync_seq ASC",
+            p.view_of(),
+        )?
+    } else {
+        db.query(
+            "SELECT id, ledger_type, name, phone, created_at_ms, updated_at_ms, deleted, avatar_preset, avatar_image_id, sync_seq FROM contacts ORDER BY sync_seq ASC"
         )?
     }
-    let _ = db.exec("COMMIT")?
+    let out: Vec<Contact> = []
+    for r in 0..rows.len() {
+        out.push(contact_from_row(rows, r))
+    }
+    out
+}
+
+/// Fetches transactions updated after `since_seq` (or `since_ms` fallback for v1 clients).
+pub fn txs_since_seq_db(
+    mut db: bsqlite.Database,
+    since_seq: i64,
+    since_ms: i64,
+) -> Vec<LedgerTx> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = if since_seq > 0 {
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(since_seq)]
+        db.query_params(
+            "SELECT id, contact_id, direction, amount_piasters, note, image_id, occurred_at_ms, created_at_ms, updated_at_ms, deleted, sync_seq FROM transactions WHERE sync_seq > ? ORDER BY sync_seq ASC",
+            p.view_of(),
+        )?
+    } else if since_ms > 0 {
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(since_ms)]
+        db.query_params(
+            "SELECT id, contact_id, direction, amount_piasters, note, image_id, occurred_at_ms, created_at_ms, updated_at_ms, deleted, sync_seq FROM transactions WHERE updated_at_ms > ? ORDER BY sync_seq ASC",
+            p.view_of(),
+        )?
+    } else {
+        db.query(
+            "SELECT id, contact_id, direction, amount_piasters, note, image_id, occurred_at_ms, created_at_ms, updated_at_ms, deleted, sync_seq FROM transactions ORDER BY sync_seq ASC"
+        )?
+    }
+    let out: Vec<LedgerTx> = []
+    for r in 0..rows.len() {
+        out.push(tx_from_row(rows, r))
+    }
+    out
+}
+
+/// Atomically validates, LWW-merges incoming rows, assigns monotonic `sync_seq`, and returns deltas.
+pub fn merge_sync_db(
+    mut db: bsqlite.Database,
+    req: SyncRequest,
+    now_ms: i64,
+) -> SyncResponse needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate<SyncResponse>({ mut txdb =>
+        let last_seq = read_last_seq(mut txdb)?
+        let store_epoch = read_meta(mut txdb, "store_epoch")? ?? ""
+        let applied_contacts: i64 = 0
+        let applied_transactions: i64 = 0
+        let accepted_contact_ids: Vec<str> = []
+        let accepted_tx_ids: Vec<str> = []
+        let rejected_contact_ids: Vec<str> = []
+        let rejected_tx_ids: Vec<str> = []
+
+        for inc in req.contacts {
+            let valid_id = !inc.id.trim().is_empty()
+            let valid_ledger = inc.ledger_type == "customer" || inc.ledger_type == "supplier"
+            let valid_avatar = inc.avatar_image_id.is_empty() || is_safe_upload_id(inc.avatar_image_id)
+            if !(valid_id && valid_ledger && valid_avatar) {
+                rejected_contact_ids.push(inc.id.clone())
+                continue
+            }
+
+            let lookup_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(inc.id.clone())]
+            let existing = txdb.query_params(
+                "SELECT updated_at_ms, deleted FROM contacts WHERE id = ?",
+                lookup_p.view_of(),
+            )?
+            let should_write = if existing.len() == 0 {
+                true
+            } else {
+                let cur_updated = cell_i64(existing, 0, 0)
+                let cur_deleted = cell_i64(existing, 0, 1) != 0
+                lww_winner(cur_updated, inc.updated_at_ms, cur_deleted, inc.deleted) == 2
+            }
+
+            if should_write {
+                last_seq += 1
+                let del_int: i64 = if inc.deleted { 1 } else { 0 }
+                let up_p: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.text(inc.id.clone()),
+                    bsqlite.OwnedVal.text(inc.ledger_type),
+                    bsqlite.OwnedVal.text(inc.name),
+                    bsqlite.OwnedVal.text(inc.phone),
+                    bsqlite.OwnedVal.Int(inc.created_at_ms),
+                    bsqlite.OwnedVal.Int(inc.updated_at_ms),
+                    bsqlite.OwnedVal.Int(del_int),
+                    bsqlite.OwnedVal.text(inc.avatar_preset),
+                    bsqlite.OwnedVal.text(inc.avatar_image_id),
+                    bsqlite.OwnedVal.Int(last_seq),
+                ]
+                txdb.exec_params(
+                    "INSERT OR REPLACE INTO contacts (id, ledger_type, name, phone, created_at_ms, updated_at_ms, deleted, avatar_preset, avatar_image_id, sync_seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    up_p.view_of(),
+                )?
+                applied_contacts += 1
+            }
+            accepted_contact_ids.push(inc.id.clone())
+        }
+
+        for inc in req.transactions {
+            let valid_id = !inc.id.trim().is_empty()
+            let valid_cid = !inc.contact_id.trim().is_empty()
+            let valid_dir = inc.direction == "gave" || inc.direction == "took"
+            let valid_img = inc.image_id.is_empty() || is_safe_upload_id(inc.image_id)
+            let valid_amt = inc.deleted || is_valid_amount(inc.amount_piasters)
+            if !(valid_id && valid_cid && valid_dir && valid_img && valid_amt) {
+                rejected_tx_ids.push(inc.id.clone())
+                continue
+            }
+
+            let lookup_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(inc.id.clone())]
+            let existing = txdb.query_params(
+                "SELECT updated_at_ms, deleted FROM transactions WHERE id = ?",
+                lookup_p.view_of(),
+            )?
+            let should_write = if existing.len() == 0 {
+                true
+            } else {
+                let cur_updated = cell_i64(existing, 0, 0)
+                let cur_deleted = cell_i64(existing, 0, 1) != 0
+                lww_winner(cur_updated, inc.updated_at_ms, cur_deleted, inc.deleted) == 2
+            }
+
+            if should_write {
+                last_seq += 1
+                let del_int: i64 = if inc.deleted { 1 } else { 0 }
+                let up_p: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.text(inc.id.clone()),
+                    bsqlite.OwnedVal.text(inc.contact_id),
+                    bsqlite.OwnedVal.text(inc.direction),
+                    bsqlite.OwnedVal.Int(inc.amount_piasters),
+                    bsqlite.OwnedVal.text(inc.note),
+                    bsqlite.OwnedVal.text(inc.image_id),
+                    bsqlite.OwnedVal.Int(inc.occurred_at_ms),
+                    bsqlite.OwnedVal.Int(inc.created_at_ms),
+                    bsqlite.OwnedVal.Int(inc.updated_at_ms),
+                    bsqlite.OwnedVal.Int(del_int),
+                    bsqlite.OwnedVal.Int(last_seq),
+                ]
+                txdb.exec_params(
+                    "INSERT OR REPLACE INTO transactions (id, contact_id, direction, amount_piasters, note, image_id, occurred_at_ms, created_at_ms, updated_at_ms, deleted, sync_seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    up_p.view_of(),
+                )?
+                applied_transactions += 1
+            }
+            accepted_tx_ids.push(inc.id.clone())
+        }
+
+        write_meta(mut txdb, "last_seq", std.text.show(last_seq))?
+
+        let contacts_out = contacts_since_seq_db(mut txdb, req.since_seq, req.since_ms)?
+        let txs_out = txs_since_seq_db(mut txdb, req.since_seq, req.since_ms)?
+
+        SyncResponse {
+            server_time_ms: now_ms,
+            server_seq: last_seq,
+            store_epoch: store_epoch,
+            contacts: contacts_out,
+            transactions: txs_out,
+            applied_contacts: applied_contacts,
+            applied_transactions: applied_transactions,
+            accepted_contact_ids: accepted_contact_ids,
+            accepted_tx_ids: accepted_tx_ids,
+            rejected_contact_ids: rejected_contact_ids,
+            rejected_tx_ids: rejected_tx_ids,
+        }
+    })?
+}
+
+/// Computes non-deleted contact summaries in a single SQL aggregate query.
+pub fn build_contact_views_db(mut db: bsqlite.Database) -> Vec<ContactView> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query(
+        """
+        SELECT
+            c.id,
+            c.ledger_type,
+            c.name,
+            c.phone,
+            COALESCE(SUM(CASE WHEN t.direction = 'gave' THEN t.amount_piasters ELSE 0 END), 0) AS total_given,
+            COALESCE(SUM(CASE WHEN t.direction = 'took' THEN t.amount_piasters ELSE 0 END), 0) AS total_received,
+            c.updated_at_ms
+        FROM contacts c
+        LEFT JOIN transactions t ON t.contact_id = c.id AND t.deleted = 0
+        WHERE c.deleted = 0
+        GROUP BY c.id
+        """
+    )?
+    let out: Vec<ContactView> = []
+    for r in 0..rows.len() {
+        let given = cell_i64(rows, r, 4)
+        let recv = cell_i64(rows, r, 5)
+        out.push(ContactView {
+            id: cell_str(rows, r, 0),
+            ledger_type: cell_str(rows, r, 1),
+            name: cell_str(rows, r, 2),
+            phone: cell_str(rows, r, 3),
+            total_given: given,
+            total_received: recv,
+            balance: given - recv,
+            updated_at_ms: cell_i64(rows, r, 6),
+        })
+    }
+    out
+}
+
+/// Lists non-deleted transactions whose parent contact is also active, optionally filtered by `contact_filter`.
+pub fn list_active_txs_db(
+    mut db: bsqlite.Database,
+    contact_filter: str,
+) -> Vec<LedgerTx> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = if !contact_filter.is_empty() {
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(contact_filter)]
+        db.query_params(
+            """
+            SELECT t.id, t.contact_id, t.direction, t.amount_piasters, t.note, t.image_id,
+                   t.occurred_at_ms, t.created_at_ms, t.updated_at_ms, t.deleted, t.sync_seq
+            FROM transactions t
+            INNER JOIN contacts c ON c.id = t.contact_id AND c.deleted = 0
+            WHERE t.deleted = 0 AND t.contact_id = ?
+            ORDER BY t.occurred_at_ms DESC, t.created_at_ms DESC
+            """,
+            p.view_of(),
+        )?
+    } else {
+        db.query(
+            """
+            SELECT t.id, t.contact_id, t.direction, t.amount_piasters, t.note, t.image_id,
+                   t.occurred_at_ms, t.created_at_ms, t.updated_at_ms, t.deleted, t.sync_seq
+            FROM transactions t
+            INNER JOIN contacts c ON c.id = t.contact_id AND c.deleted = 0
+            WHERE t.deleted = 0
+            ORDER BY t.occurred_at_ms DESC, t.created_at_ms DESC
+            """
+        )?
+    }
+    let out: Vec<LedgerTx> = []
+    for r in 0..rows.len() {
+        out.push(tx_from_row(rows, r))
+    }
+    out
 }
