@@ -15,7 +15,7 @@ ROOT="$ServerWslDir"
 cd "\$ROOT"
 mkdir -p data/uploads
 export KUNNASH_PORT="$Port"
-echo "Starting Kunnash Blood Sync Server on http://0.0.0.0:$Port ..."
+echo "Starting Kunnash Blood Sync Server on http://127.0.0.1:$Port ..."
 exec ./dist/kunnash-server
 "@ -replace "`r", ""
 

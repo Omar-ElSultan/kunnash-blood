@@ -753,13 +753,13 @@ Use positional call syntax (no named keyword arguments) against `bsqlite.Databas
 
 #### 7. Verification Commands & Prerequisites
 
-**Prerequisites:** Windows PowerShell 5.1, Flutter 3.50+ / Dart 3.14+, JDK 17 (`C:\Program Files\Android\Android Studio\jbr`), and WSL `Ubuntu` with Blood v0.0.26 at `/home/elsultan/.blood/bin/blood`.
+**Prerequisites:** Windows PowerShell 5.1, Flutter 3.50+ / Dart 3.14+, JDK 17 (`C:\Program Files\Android\Android Studio\jbr`), and WSL `Ubuntu` with Blood v0.0.26 at `$HOME/.blood/bin/blood`.
 
-*   **Static Analysis:** `cd C:\Users\ElSultan\.gemini\antigravity\scratch\kunnash-blood\android_app; flutter analyze --no-fatal-infos` — pass criterion: `0` errors, `0` warnings.
-*   **Flutter Tests:** `cd C:\Users\ElSultan\.gemini\antigravity\scratch\kunnash-blood\android_app; flutter test` — pass criterion: `18` existing + all new tests in `security_sync_test.dart` pass.
-*   **Blood Core Check & Tests:** `wsl -d Ubuntu --cd /mnt/c/Users/ElSultan/.gemini/antigravity/scratch/kunnash-blood/blood_core /bin/sh -c 'PATH="$HOME/.blood/bin:$PATH" blood check && PATH="$HOME/.blood/bin:$PATH" blood test'` — pass criterion: exit `0`, `5/5` tests pass.
-*   **Blood Server Check & Tests:** `wsl -d Ubuntu --cd /mnt/c/Users/ElSultan/.gemini/antigravity/scratch/kunnash-blood/blood_server /bin/sh -c 'PATH="$HOME/.blood/bin:$PATH" blood check && PATH="$HOME/.blood/bin:$PATH" blood test'` — pass criterion: exit `0`, `3` existing + all new tests pass.
-*   **Release APK Build & Native Lib Check:** `$env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"; cd C:\Users\ElSultan\.gemini\antigravity\scratch\kunnash-blood\android_app; flutter build apk --release; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::OpenRead("build\app\outputs\flutter-apk\app-release.apk").Entries.FullName | Select-String "libkunnash_core.so"` — pass criterion: exit `0` and output includes `lib/arm64-v8a/libkunnash_core.so`.
+*   **Static Analysis:** `cd <repo>\android_app; flutter analyze --no-fatal-infos` — pass criterion: `0` errors, `0` warnings.
+*   **Flutter Tests:** `cd <repo>\android_app; flutter test` — pass criterion: `18` existing + all new tests in `security_sync_test.dart` pass.
+*   **Blood Core Check & Tests:** `wsl -d Ubuntu --cd <repo>/blood_core /bin/sh -c 'PATH="$HOME/.blood/bin:$PATH" blood check && PATH="$HOME/.blood/bin:$PATH" blood test'` — pass criterion: exit `0`, `5/5` tests pass.
+*   **Blood Server Check & Tests:** `wsl -d Ubuntu --cd <repo>/blood_server /bin/sh -c 'PATH="$HOME/.blood/bin:$PATH" blood check && PATH="$HOME/.blood/bin:$PATH" blood test'` — pass criterion: exit `0`, `3` existing + all new tests pass.
+*   **Release APK Build & Native Lib Check:** `$env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"; cd <repo>\android_app; flutter build apk --release; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::OpenRead("build\app\outputs\flutter-apk\app-release.apk").Entries.FullName | Select-String "libkunnash_core.so"` — pass criterion: exit `0` and output includes `lib/arm64-v8a/libkunnash_core.so`.
 
 --------------------------------------------------------------------------------
 

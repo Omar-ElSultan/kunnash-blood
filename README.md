@@ -4,7 +4,8 @@
 [![Blood](https://img.shields.io/badge/Blood-v0.0.26%20(C%20ABI%20%2F%20Dart%20FFI)-8B0000)](https://github.com/Omar-ElSultan/kunnash-blood)
 [![Android](https://img.shields.io/badge/Android-API%2028%2B-3DDC84?logo=android&logoColor=white)](https://developer.android.com/)
 [![Offline-First](https://img.shields.io/badge/Architecture-Offline--First%20SQLite-003B57?logo=sqlite&logoColor=white)](https://www.sqlite.org/)
-[![Tests](https://img.shields.io/badge/Tests-18%20Flutter%20%2B%208%20Blood%20passing-2EA44F)](#testing--verification)
+[![Tests](https://img.shields.io/badge/Tests-31%20Flutter%20%2B%2011%20Blood%20passing-2EA44F)](#testing--verification)
+[![Release](https://img.shields.io/github/v/release/Omar-ElSultan/kunnash-blood?color=0F766E)](https://github.com/Omar-ElSultan/kunnash-blood/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-D97706.svg)](LICENSE)
 
 **Kunnash Blood** is an offline-first Arabic (RTL) Flutter Android application for managing **customer and supplier ledgers**, backed by a native **Blood (v0.0.26)** accounting core (`libkunnash_core.so` via `dart:ffi`) and an optional self-hosted **Blood HTTP + SQLite sync server**.
@@ -89,16 +90,20 @@ kunnash-blood/
 │   │   ├── core/blood_engine.dart                      # dart:ffi bridge + Dart fallback
 │   │   ├── data/
 │   │   │   ├── local_db.dart                           # SQLite schema & queries
+│   │   │   ├── media_sync_helper.dart                  # Shared media upload/download helper
 │   │   │   ├── sync_service.dart                       # Blood server HTTP sync client
 │   │   │   ├── google_drive_sync.dart                  # Google Drive appDataFolder sync
 │   │   │   └── local_backup_service.dart               # Portable JSON backup/restore
+│   │   ├── domain/ports.dart                           # Hexagonal I/O ports
 │   │   ├── models/ledger_models.dart                   # Domain models & money formatting
 │   │   ├── state/ledger_controller.dart                # State management & auto-sync debounce
 │   │   └── ui/                                         # Screens, sheets, avatars & theme
 │   ├── android/app/src/main/
 │   │   ├── jniLibs/arm64-v8a/libkunnash_core.so        # Prebuilt Blood C ABI library (80 KB)
 │   │   └── kotlin/.../MainActivity.kt                  # WhatsApp, dialer & SAF MethodChannels
-│   └── test/kunnash_test.dart                          # 18 unit & widget tests
+│   └── test/
+│       ├── kunnash_test.dart                           # 18 unit & widget tests
+│       └── security_sync_test.dart                     # 13 security, sync & UI regression tests
 ├── blood_core/                                         # Native Blood accounting core
 │   ├── lib.blood                                       # Exported C ABI functions
 │   ├── lib_tests.blood                                 # 5 Blood core unit tests
@@ -106,13 +111,16 @@ kunnash-blood/
 │       ├── arm64-v8a/libkunnash_core.so
 │       └── kunnash_core.h
 ├── blood_server/                                       # Self-hosted HTTP + SQLite sync server
-│   ├── main.blood                                      # HTTP routes, CORS & upload validation
+│   ├── main.blood                                      # HTTP routes, auth & upload validation
 │   ├── store.blood                                     # bsqlite persistence & LWW merge
-│   └── store_tests.blood                               # 3 Blood server unit tests
+│   └── store_tests.blood                               # 6 Blood server unit tests
+├── fixtures/
+│   └── core_parity.json                                # Cross-target core/server parity fixture
 ├── scripts/
 │   ├── build-android-core.sh                           # Cross-compiles Blood core for arm64-v8a
 │   └── run-server.ps1                                  # Launches Blood sync server on WSL Ubuntu
 ├── .github/workflows/flutter-ci.yml                    # GitHub Actions CI (analyze + test)
+├── DESIGN.md                                           # Architecture & security hardening spec
 ├── CHANGELOG.md
 ├── CONTRIBUTING.md
 ├── SECURITY.md
@@ -204,9 +212,9 @@ From Windows PowerShell:
 
 ## Testing & Verification
 
-- **Flutter Suite (18 tests):** Covers `BloodEngine` math & LWW tie-breaking, HTTP sync client mocks, Google Drive REST v3 client, avatar round-trips, backup JSON serialization/validation, debounced auto-sync, and full Arabic RTL widget flows (Customer/Supplier tabs, WhatsApp receipt rendering, cloud sync sheet, and local backup merge confirmation).
+- **Flutter Suite (31 tests):** Covers `BloodEngine` math & LWW tie-breaking, HTTP sync client mocks, Google Drive REST v3 client, avatar round-trips, backup JSON serialization/validation, debounced auto-sync, Arabic RTL widget flows (`kunnash_test.dart`, 18 tests), plus clock-skew/HLC sync, `sync_seq`/`store_epoch` handling, path-traversal protection, atomic replace restore, media sync split errors, controller disposal, and Arabic receipt labels (`security_sync_test.dart`, 13 tests).
 - **Blood Core Suite (5 tests):** ABI version, amount bounds, balance classification, transaction direction handling, and LWW tombstone tie-breaking.
-- **Blood Server Suite (3 tests):** LWW parity with core rules, path-traversal upload ID validation, and sync merge balance accuracy.
+- **Blood Server Suite (6 tests):** LWW parity with core rules, path-traversal upload ID validation, sync merge balance accuracy, and security/cursor sync behavior.
 
 ---
 
