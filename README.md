@@ -1,4 +1,4 @@
-# Kunnash Blood (عمر كناش / كناش بلوط)
+# Kunnash Blood (عمر كناش / Omar Kunnash)
 
 [![Flutter](https://img.shields.io/badge/Flutter-3.50%2B%20(Dart%203.14%2B)-02569B?logo=flutter&logoColor=white)](https://flutter.dev/)
 [![Blood](https://img.shields.io/badge/Blood-v0.0.26%20(C%20ABI%20%2F%20Dart%20FFI)-8B0000)](https://github.com/Omar-ElSultan/kunnash-blood)
