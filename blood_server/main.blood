@@ -1,0 +1,237 @@
+namespace blood_server
+
+priv fn add_cors(move resp: http.Response) -> http.Response {
+    resp
+        .with_header("Access-Control-Allow-Origin", "*")
+        .with_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        .with_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+}
+
+priv fn json_err(status: u16, msg: str) -> http.Response {
+    add_cors(http.Response.json(status, ErrorBody { ok: false, error: msg.clone() }))
+}
+
+priv fn extract_query_param(raw_query: str, key: str) -> str {
+    if raw_query.is_empty() {
+        return ""
+    }
+    let parts = raw_query.split("&")
+    let prefix = "$key="
+    for part in parts {
+        if part.starts_with(prefix) {
+            return part[prefix.len()..part.len()].clone()
+        }
+    }
+    ""
+}
+
+priv layer KunnashApp(state_lock: std.sync.Shared<std.sync.Mutex<StoreState>>): http.App needs { std.sys.Fs, std.sys.Clock } {
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/api/health", 1)?
+        b.add(.Options, "/api/health", 91)?
+        b.add(.Post, "/api/sync", 2)?
+        b.add(.Options, "/api/sync", 92)?
+        b.add(.Get, "/api/contacts", 3)?
+        b.add(.Options, "/api/contacts", 93)?
+        b.add(.Get, "/api/transactions", 4)?
+        b.add(.Options, "/api/transactions", 94)?
+        b.add(.Post, "/api/uploads/{id}", 5)?
+        b.add(.Get, "/api/uploads/{id}", 6)?
+        b.add(.Options, "/api/uploads/{id}", 95)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.method() is .Options {
+            return add_cors(http.Response.no_content())
+        }
+        if http.unmatched_response(req) is .Some(answer) {
+            return add_cors(answer)
+        }
+
+        match req.route_id() {
+            91 | 92 | 93 | 94 | 95 => add_cors(http.Response.no_content())
+            1 => {
+                add_cors(http.Response.json(200, HealthResponse {
+                    ok: true,
+                    service: "kunnash-blood-server",
+                    version: "1.0.0",
+                }))
+            }
+            2 => {
+                let body_str = std.text.from_utf8_slice(req.body_bytes()) catch {
+                    std.Malformed { .. } => return json_err(400, "invalid utf-8 body")
+                }
+                let sync_req = std.json.decode<SyncRequest>(body_str) catch {
+                    std.json.Bad { .. } => return json_err(400, "invalid sync json payload")
+                }
+                let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000
+                let res_tuple: (SyncResponse, bool, str) = std.sync.Shared.with_mutex(state_lock, { mut st =>
+                    let counts = merge_sync(mut st, sync_req.contacts, sync_req.transactions)
+                    let persist_err: str = ""
+                    let persisted = true
+                    persist_store(st) catch {
+                        e => {
+                            persisted = false
+                            persist_err = bsqlite.error_text(e)
+                        }
+                    }
+                    let resp = SyncResponse {
+                        server_time_ms: now_ms,
+                        contacts: contacts_since(st, sync_req.since_ms),
+                        transactions: txs_since(st, sync_req.since_ms),
+                        applied_contacts: counts.0,
+                        applied_transactions: counts.1,
+                    }
+                    (resp, persisted, persist_err)
+                })
+                if !res_tuple.1 {
+                    return json_err(500, "persist failed: ${res_tuple.2}")
+                }
+                add_cors(http.Response.json(200, res_tuple.0))
+            }
+            3 => {
+                let views = std.sync.Shared.with_mutex(state_lock, { st =>
+                    build_contact_views(st)
+                })
+                add_cors(http.Response.json(200, views))
+            }
+            4 => {
+                let q_str = std.text.from_utf8_slice(req.query()) catch {
+                    std.Malformed { .. } => ""
+                }
+                let cid = extract_query_param(q_str, "contact_id")
+                let txs = std.sync.Shared.with_mutex(state_lock, { st =>
+                    list_active_txs(st, cid)
+                })
+                add_cors(http.Response.json(200, txs))
+            }
+            5 => {
+                let id = req.param(0) ?? ""
+                if !is_safe_upload_id(id) {
+                    return json_err(400, "invalid upload id")
+                }
+                let body_str = std.text.from_utf8_slice(req.body_bytes()) catch {
+                    std.Malformed { .. } => return json_err(400, "invalid utf-8 upload body")
+                }
+                let up_req = std.json.decode<UploadRequest>(body_str) catch {
+                    std.json.Bad { .. } => return json_err(400, "invalid upload json")
+                }
+                if up_req.data_b64.is_empty() {
+                    return json_err(400, "data_b64 is required")
+                }
+                let uploads_dir = std.sync.Shared.with_mutex(state_lock, { st => st.uploads_dir.clone() })
+                let rec = UploadRecord {
+                    id: id.clone(),
+                    mime: if up_req.mime.is_empty() { "image/jpeg" } else { up_req.mime.clone() },
+                    data_b64: up_req.data_b64.clone(),
+                }
+                let encoded = std.json.encode(rec)
+                let path = std.path.join(uploads_dir, "$id.json")
+                let save_ok = true
+                std.sys.Fs.make_dir_all(uploads_dir) catch {
+                    std.sys.IoError { .. } => save_ok = false
+                }
+                if save_ok {
+                    std.sys.Fs.write(path, std.bytes.of_str(encoded)) catch {
+                        std.sys.IoError { .. } => save_ok = false
+                    }
+                }
+                if !save_ok {
+                    return json_err(500, "failed to save upload")
+                }
+                add_cors(http.Response.json(200, UploadAck { ok: true, id: id }))
+            }
+            6 => {
+                let id = req.param(0) ?? ""
+                if !is_safe_upload_id(id) {
+                    return json_err(400, "invalid upload id")
+                }
+                let uploads_dir = std.sync.Shared.with_mutex(state_lock, { st => st.uploads_dir.clone() })
+                let path = std.path.join(uploads_dir, "$id.json")
+                let exists = std.sys.Fs.exists(path) ?? false
+                let read_failed = false
+                let found_json: Option<str> = if exists {
+                    let txt = std.sys.Fs.read_text(path) catch {
+                        std.sys.IoError { .. } => {
+                            read_failed = true
+                            ""
+                        }
+                        std.Malformed { .. } => {
+                            read_failed = true
+                            ""
+                        }
+                    }
+                    if read_failed || txt.is_empty() { .None } else { .Some(txt) }
+                } else {
+                    .None
+                }
+                match found_json {
+                    .Some(raw) => {
+                        add_cors(
+                            http.Response.text(200, raw).with_content_type("application/json; charset=utf-8")
+                        )
+                    }
+                    .None => json_err(404, "upload not found")
+                }
+            }
+            _ => add_cors(http.Response.status(404))
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    let rc: u8 = provide { std.sys.Host } {
+        let port_u64: u64 = match std.sys.Env.var("KUNNASH_PORT") {
+            .Some(s) => std.num.parse_u64(s) catch {
+                std.Malformed { .. } => 8080
+                std.Overflow { .. } => 8080
+            }
+            .None => 8080
+        }
+        let port: u16 = if port_u64 > 0 && port_u64 <= 65535 { port_u64.to_u16() } else { 8080u16 }
+        let data_dir = std.sys.Env.var("KUNNASH_DATA_DIR") ?? "data"
+        let uploads_dir = std.path.join(data_dir, "uploads")
+        let db_path = std.path.join(data_dir, "kunnash.db")
+
+        std.sys.Fs.make_dir_all(uploads_dir) catch {
+            e => {
+                std.sys.Stdio.eprintln("failed to create data dir: $e")
+                return 1
+            }
+        }
+
+        let initial_state = load_store(db_path, uploads_dir) catch {
+            e => {
+                std.sys.Stdio.eprintln("failed to open sqlite db: ${bsqlite.error_text(e)}")
+                return 1
+            }
+        }
+        let shared_state = std.sync.Shared.new_mutex<StoreState>(initial_state)
+        defer { std.sync.Shared.release_mutex(move shared_state) }
+
+        std.sys.Stdio.eprintln("kunnash-blood-server listening on 0.0.0.0:$port (db=$db_path)")
+        let cfg = http.Config { max_body: 16 * 1024 * 1024 }
+        let opts = http.ServeOptions { addr: http.ANY_ADDR, config: cfg }
+
+        provide { KunnashApp(shared_state) } {
+            http.serve_with(port, opts, { _ => .Continue }) catch {
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("server io error: $kind ($path)")
+                    return 1
+                }
+                http.RouteConflict.Duplicate { .. }
+                | http.RouteConflict.AmbiguousParam { .. }
+                | http.RouteConflict.AmbiguousAffix { .. }
+                | http.RouteConflict.DuplicateRouteId { .. }
+                | http.RouteConflict.InvalidPattern { .. }
+                | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                    std.sys.Stdio.eprintln("server route conflict")
+                    return 1
+                }
+            }
+        }
+        0
+    }
+    rc
+}

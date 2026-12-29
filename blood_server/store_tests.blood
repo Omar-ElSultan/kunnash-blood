@@ -1,0 +1,104 @@
+namespace blood_server
+
+test "lww winner matches core rules and tombstone tie-break" {
+    assert lww_winner(100, 200, false, false) == 2
+    assert lww_winner(300, 200, false, false) == 1
+    assert lww_winner(200, 200, false, true) == 2
+    assert lww_winner(200, 200, true, false) == 1
+    assert lww_winner(200, 200, false, false) == 0
+}
+
+test "upload id validator blocks path traversal" {
+    assert is_safe_upload_id("img_abc123-XYZ")
+    assert !is_safe_upload_id("")
+    assert !is_safe_upload_id("../secret")
+    assert !is_safe_upload_id("a/b")
+    assert !is_safe_upload_id("img.png")
+}
+
+test "merge sync and contact views compute exact balances" {
+    let state = StoreState {
+        contacts: [],
+        transactions: [],
+        db_path: ":memory:",
+        uploads_dir: "tmp",
+    }
+    let c1 = Contact {
+        id: "c1",
+        ledger_type: "customer",
+        name: "أحمد",
+        phone: "+201012345678",
+        created_at_ms: 1000,
+        updated_at_ms: 1000,
+        deleted: false,
+    }
+    let t1 = LedgerTx {
+        id: "t1",
+        contact_id: "c1",
+        direction: "gave",
+        amount_piasters: 50000,
+        note: "بضاعة",
+        image_id: "img_1",
+        occurred_at_ms: 1100,
+        created_at_ms: 1100,
+        updated_at_ms: 1100,
+        deleted: false,
+    }
+    let t2 = LedgerTx {
+        id: "t2",
+        contact_id: "c1",
+        direction: "took",
+        amount_piasters: 20000,
+        note: "دفعة",
+        image_id: "",
+        occurred_at_ms: 1200,
+        created_at_ms: 1200,
+        updated_at_ms: 1200,
+        deleted: false,
+    }
+
+    let applied = merge_sync(mut state, [c1], [t1, t2])
+    assert applied.0 == 1
+    assert applied.1 == 2
+
+    let views = build_contact_views(state)
+    assert views.len() == 1
+    assert views[0].total_given == 50000
+    assert views[0].total_received == 20000
+    assert views[0].balance == 30000
+
+    let delta = txs_since(state, 1150)
+    assert delta.len() == 1
+    assert delta[0].id == "t2"
+
+    // Older update must be ignored; tombstone at equal timestamp wins.
+    let stale_t1 = LedgerTx {
+        id: "t1",
+        contact_id: "c1",
+        direction: "gave",
+        amount_piasters: 99999,
+        note: "stale",
+        image_id: "",
+        occurred_at_ms: 1000,
+        created_at_ms: 1000,
+        updated_at_ms: 1000,
+        deleted: false,
+    }
+    let del_t2 = LedgerTx {
+        id: "t2",
+        contact_id: "c1",
+        direction: "took",
+        amount_piasters: 20000,
+        note: "دفعة",
+        image_id: "",
+        occurred_at_ms: 1200,
+        created_at_ms: 1200,
+        updated_at_ms: 1200,
+        deleted: true,
+    }
+    let applied2 = merge_sync(mut state, [], [stale_t1, del_t2])
+    assert applied2.1 == 1
+    let active = list_active_txs(state, "c1")
+    assert active.len() == 1
+    assert active[0].amount_piasters == 50000
+}

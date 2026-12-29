@@ -1,0 +1,13 @@
+Package {
+    name: "kunnash_core"
+    ffi: Ffi {
+        symbols: [
+            "kunnash_core_version",
+            "kunnash_validate_amount",
+            "kunnash_compute_balance",
+            "kunnash_balance_status",
+            "kunnash_apply_transaction",
+            "kunnash_lww_winner",
+        ]
+    }
+}

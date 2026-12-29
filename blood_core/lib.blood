@@ -1,0 +1,78 @@
+namespace kunnash_core
+
+/// Library ABI version encoded as major * 100 + minor * 10 + patch.
+@export("kunnash_core_version")
+pub fn kunnash_core_version() -> i64 {
+    100
+}
+
+/// Validates a transaction amount in minor units (piasters / halalas).
+/// Returns 1 if valid (1 ..= 99_999_999_999), otherwise 0.
+@export("kunnash_validate_amount")
+pub fn kunnash_validate_amount(amount_piasters: i64) -> i32 {
+    if amount_piasters > 0 && amount_piasters <= 999_999_999_99 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Computes the net balance in minor units:
+/// positive = receivable (لك), negative = payable (عليك), 0 = settled (متصفي).
+@export("kunnash_compute_balance")
+pub fn kunnash_compute_balance(total_given: i64, total_received: i64) -> i64 {
+    total_given - total_received
+}
+
+/// Classifies a net balance in minor units:
+/// 1 = receivable (لك), -1 = payable (عليك), 0 = settled (متصفي).
+@export("kunnash_balance_status")
+pub fn kunnash_balance_status(net_piasters: i64) -> i32 {
+    if net_piasters > 0 {
+        1
+    } else if net_piasters < 0 {
+        -1
+    } else {
+        0
+    }
+}
+
+/// Applies a single transaction to the current net balance.
+/// direction == 1: gave (أعطيت) -> adds to net balance.
+/// direction == 2: took (أخذت) -> subtracts from net balance.
+/// Any other direction leaves the balance unchanged.
+@export("kunnash_apply_transaction")
+pub fn kunnash_apply_transaction(current_net: i64, amount_piasters: i64, direction: i32) -> i64 {
+    if kunnash_validate_amount(amount_piasters) == 0 {
+        current_net
+    } else if direction == 1 {
+        current_net + amount_piasters
+    } else if direction == 2 {
+        current_net - amount_piasters
+    } else {
+        current_net
+    }
+}
+
+/// Last-Write-Wins (LWW) conflict resolver for offline-first sync.
+/// Returns 1 to keep local, 2 to accept remote, 0 if identical.
+/// When timestamps tie, a tombstone (deleted == 1) wins so deletes propagate deterministically.
+@export("kunnash_lww_winner")
+pub fn kunnash_lww_winner(
+    local_updated_ms: i64,
+    remote_updated_ms: i64,
+    local_deleted: i32,
+    remote_deleted: i32,
+) -> i32 {
+    if remote_updated_ms > local_updated_ms {
+        2
+    } else if local_updated_ms > remote_updated_ms {
+        1
+    } else if remote_deleted == 1 && local_deleted == 0 {
+        2
+    } else if local_deleted == 1 && remote_deleted == 0 {
+        1
+    } else {
+        0
+    }
+}

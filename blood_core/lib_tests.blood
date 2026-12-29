@@ -1,0 +1,43 @@
+namespace kunnash_core
+
+test "core version is 100" {
+    assert kunnash_core_version() == 100
+}
+
+test "validate amount bounds" {
+    assert kunnash_validate_amount(0) == 0
+    assert kunnash_validate_amount(-100) == 0
+    assert kunnash_validate_amount(1) == 1
+    assert kunnash_validate_amount(15050) == 1
+    assert kunnash_validate_amount(999_999_999_99) == 1
+    assert kunnash_validate_amount(1_000_000_000_00) == 0
+}
+
+test "compute balance and status" {
+    assert kunnash_compute_balance(50000, 20000) == 30000
+    assert kunnash_balance_status(30000) == 1
+
+    assert kunnash_compute_balance(15000, 40000) == -25000
+    assert kunnash_balance_status(-25000) == -1
+
+    assert kunnash_compute_balance(12345, 12345) == 0
+    assert kunnash_balance_status(0) == 0
+}
+
+test "apply transaction gave and took" {
+    assert kunnash_apply_transaction(0, 10000, 1) == 10000
+    assert kunnash_apply_transaction(10000, 3500, 2) == 6500
+    assert kunnash_apply_transaction(6500, 10000, 2) == -3500
+    assert kunnash_apply_transaction(6500, 0, 1) == 6500
+    assert kunnash_apply_transaction(6500, -500, 2) == 6500
+    assert kunnash_apply_transaction(6500, 500, 99) == 6500
+}
+
+test "lww winner timestamps and tombstone tie-break" {
+    assert kunnash_lww_winner(1000, 2000, 0, 0) == 2
+    assert kunnash_lww_winner(2000, 1000, 0, 0) == 1
+    assert kunnash_lww_winner(1000, 1000, 0, 1) == 2
+    assert kunnash_lww_winner(1000, 1000, 1, 0) == 1
+    assert kunnash_lww_winner(1000, 1000, 0, 0) == 0
+    assert kunnash_lww_winner(1000, 1000, 1, 1) == 0
+}
